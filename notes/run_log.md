@@ -110,3 +110,29 @@
   - run completed all `6` iterations
   - peak memory: `82 MiB allocated`, `106 MiB reserved`
   - skipped final serialization / roundtrip / TTT via `LOCAL_SMOKE_MODE`
+- Sliding-eval A/B harness command:
+  ```bash
+  . .venv/bin/activate && \
+  PYTHONPATH=. \
+  RUN_ID=local_slide_eval_ablation \
+  DATA_PATH=./data/datasets/fineweb10B_sp1024 \
+  TOKENIZER_PATH=./data/tokenizers/fineweb_1024_bpe.model \
+  VOCAB_SIZE=1024 \
+  LOCAL_SMOKE_MODE=1 \
+  LOCAL_VAL_MAX_SEQS=64 \
+  TRAIN_SEQ_LEN=256 \
+  VAL_BATCH_SIZE=2048 \
+  NUM_LAYERS=4 \
+  MODEL_DIM=256 \
+  NUM_HEADS=4 \
+  NUM_KV_HEADS=2 \
+  MLP_MULT=2 \
+  EVAL_STRIDE=64 \
+  EVAL_BATCH_SEQS=8 \
+  python /tmp/sliding_eval_ablation.py
+  ```
+- Sliding-eval A/B observed result:
+  - standard eval: `val_loss=6.9349`, `val_bpb=4.0571`, `runtime_s=0.648`
+  - sliding eval: `val_loss=6.9352`, `val_bpb=4.0537`, `runtime_s=0.230`
+  - delta: `val_loss +0.0003`, `val_bpb -0.0034`
+  - sliding runtime ratio vs standard: `0.354x`

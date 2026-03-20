@@ -57,6 +57,21 @@
   - public record shows strong value from evaluation structure alone
   - smoke-testable locally behind env flags without touching training, tokenizer, or quantization behavior by default
 
+## Sliding eval local ablation
+- Setup:
+  - direct local harness importing `eval_val(...)` and `eval_val_sliding(...)` from `train_gpt.py`
+  - same seed, same freshly initialized tiny model, same `LOCAL_VAL_MAX_SEQS=64` subset
+  - `TRAIN_SEQ_LEN=256`, `VAL_BATCH_SIZE=2048`, `NUM_LAYERS=4`, `MODEL_DIM=256`, `NUM_HEADS=4`, `NUM_KV_HEADS=2`, `MLP_MULT=2`
+  - sliding config: `EVAL_STRIDE=64`, `EVAL_BATCH_SEQS=8`
+- Results:
+  - standard eval: `val_loss=6.9349`, `val_bpb=4.0571`, `runtime_s=0.648`
+  - sliding eval: `val_loss=6.9352`, `val_bpb=4.0537`, `runtime_s=0.230`
+  - delta: `val_loss +0.0003`, `val_bpb -0.0034`, `runtime ratio 0.354x`
+- Takeaway:
+  - sliding-window eval looks worth keeping
+  - on this local slice it is effectively loss-neutral, slightly better on BPB, and materially faster
+  - next highest-confidence missing public improvement is still FP16 tied-embedding export protection, because it targets the quantize/dequantize roundtrip gap without changing default training behavior
+
 ## Execution Path Map
 - Entry point: `main()` orchestrates setup, training, validation, export, roundtrip eval, and final LoRA TTT eval.
 - Training loop:

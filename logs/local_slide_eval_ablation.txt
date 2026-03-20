@@ -1,0 +1,3 @@
+standard val_loss:6.9349 val_bpb:4.0571 runtime_s:0.648
+sliding val_loss:6.9352 val_bpb:4.0537 runtime_s:0.230 stride:64 batch_seqs:8
+delta_bpb:-0.0034 delta_loss:0.0003 speed_ratio:0.354
