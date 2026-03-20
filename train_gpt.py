@@ -99,6 +99,9 @@ class Hyperparameters:
     ttt_selective_enable = bool(int(os.environ.get("TTT_SELECTIVE_ENABLE", "0")))
     ttt_surprise_threshold = float(os.environ.get("TTT_SURPRISE_THRESHOLD", 0.0))
     ttt_surprise_warmup_chunks = int(os.environ.get("TTT_SURPRISE_WARMUP_CHUNKS", 1))
+    ttt_benefit_gate_enable = bool(int(os.environ.get("TTT_BENEFIT_GATE_ENABLE", "0")))
+    ttt_benefit_probe_chunks = int(os.environ.get("TTT_BENEFIT_PROBE_CHUNKS", 1))
+    ttt_benefit_min_gain = float(os.environ.get("TTT_BENEFIT_MIN_GAIN", 0.0))
 
 # -----------------------------
 # MUON OPTIMIZER 
@@ -962,27 +965,211 @@ def _accumulate_bpb(
     byte_sum += tok_bytes.sum()
     token_count += chunk_len
 
-def eval_val_ttt_lora(
+def _load_ttt_doc_chunk(
+    all_tokens: Tensor,
+    doc_start: int,
+    pred_len: int,
+    num_chunks: int,
+    ci: int,
+    chunk_size: int,
+    eval_seq_len: int,
+    device: torch.device,
+) -> tuple[Tensor, Tensor, int, int]:
+    ws, wl, co, cl = _compute_chunk_window(ci, pred_len, num_chunks, chunk_size, eval_seq_len)
+    chunk = all_tokens[doc_start + ws: doc_start + ws + wl + 1]
+    toks = chunk.to(dtype=torch.int64, device=device)
+    return toks[:-1].unsqueeze(0), toks[1:].unsqueeze(0), co, cl
+
+def _eval_val_ttt_lora_benefit_gate(
     args: Hyperparameters,
     base_model: GPT,
     rank: int,
     world_size: int,
     device: torch.device,
+    all_tokens: Tensor,
+    rank_docs: list[tuple[int, int]],
     base_bytes_lut: Tensor,
     has_leading_space_lut: Tensor,
     is_boundary_token_lut: Tensor,
 ) -> tuple[float, float]:
-    """Evaluate with batched LoRA test-time training. Returns (val_loss, val_bpb)."""
-    # Load validation tokens and find document boundaries
-    files = sorted(glob.glob(args.val_files))
-    all_tokens = torch.cat([load_data_shard(Path(f)) for f in files])
-    if args.local_smoke_mode and args.local_val_max_seqs > 0:
-        max_tokens = args.local_val_max_seqs * args.train_seq_len + 1
-        all_tokens = all_tokens[: min(all_tokens.numel(), max_tokens)]
-    docs = _find_docs(all_tokens)
+    chunk_size = args.ttt_chunk_size
+    eval_seq_len = args.ttt_eval_seq_len
+    lora_rank = args.ttt_lora_rank
+    probe_chunks = max(args.ttt_benefit_probe_chunks, 1)
+    min_gain = args.ttt_benefit_min_gain
 
-    # Each rank takes a contiguous slice of documents
-    rank_docs = docs[(len(docs) * rank) // world_size : (len(docs) * (rank + 1)) // world_size]
+    total_docs = len(rank_docs)
+    adapted_docs = 0
+    skipped_docs = 0
+    probe_positive_docs = 0
+    probe_gain_sum = 0.0
+    probe_gain_count = 0
+
+    lora = BatchedTTTLoRA(1, base_model, lora_rank).to(device)
+    opt = _build_ttt_optimizer(lora, args)
+
+    loss_sum = torch.zeros((), device=device, dtype=torch.float64)
+    byte_sum = torch.zeros((), device=device, dtype=torch.float64)
+    token_count = torch.zeros((), device=device, dtype=torch.float64)
+
+    for doc_start, doc_len in rank_docs:
+        lora.reset()
+        _reset_ttt_optimizer(opt)
+
+        pred_len = doc_len - 1
+        num_chunks = (pred_len + chunk_size - 1) // chunk_size
+        if num_chunks <= 0:
+            continue
+
+        probe_train_chunks = min(probe_chunks, max(num_chunks - 1, 0))
+        if probe_train_chunks <= 0:
+            skipped_docs += 1
+            for ci in range(num_chunks):
+                x, y, co, cl = _load_ttt_doc_chunk(
+                    all_tokens, doc_start, pred_len, num_chunks, ci, chunk_size, eval_seq_len, device
+                )
+                with torch.no_grad(), torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+                    ptl = base_model(x, y, lora=lora)
+                _accumulate_bpb(
+                    ptl, x, y, 0, co, cl,
+                    base_bytes_lut, has_leading_space_lut, is_boundary_token_lut,
+                    loss_sum, byte_sum, token_count,
+                )
+            continue
+
+        probe_next_ci = probe_train_chunks
+        x_next, y_next, next_co, next_cl = _load_ttt_doc_chunk(
+            all_tokens, doc_start, pred_len, num_chunks, probe_next_ci, chunk_size, eval_seq_len, device
+        )
+        with torch.no_grad(), torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+            baseline_next_ptl = base_model(x_next, y_next, lora=lora)
+        baseline_next_loss = float(baseline_next_ptl[0, next_co:next_co + next_cl].mean().item())
+
+        for ci in range(probe_train_chunks):
+            x, y, co, cl = _load_ttt_doc_chunk(
+                all_tokens, doc_start, pred_len, num_chunks, ci, chunk_size, eval_seq_len, device
+            )
+            with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+                ptl = base_model(x, y, lora=lora)
+            with torch.no_grad():
+                _accumulate_bpb(
+                    ptl, x, y, 0, co, cl,
+                    base_bytes_lut, has_leading_space_lut, is_boundary_token_lut,
+                    loss_sum, byte_sum, token_count,
+                )
+            probe_loss = ptl[:, co:co + cl].mean(dim=-1)
+            opt.zero_grad()
+            probe_loss.sum().backward()
+            opt.step()
+
+        probe_next_trainable = probe_next_ci < num_chunks - 1
+        if probe_next_trainable:
+            with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+                probed_next_ptl = base_model(x_next, y_next, lora=lora)
+        else:
+            with torch.no_grad(), torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+                probed_next_ptl = base_model(x_next, y_next, lora=lora)
+        probed_next_loss = float(probed_next_ptl[0, next_co:next_co + next_cl].mean().item())
+        probe_gain = baseline_next_loss - probed_next_loss
+        probe_gain_sum += probe_gain
+        probe_gain_count += 1
+
+        if probe_gain >= min_gain:
+            adapted_docs += 1
+            probe_positive_docs += 1
+            with torch.no_grad():
+                _accumulate_bpb(
+                    probed_next_ptl, x_next, y_next, 0, next_co, next_cl,
+                    base_bytes_lut, has_leading_space_lut, is_boundary_token_lut,
+                    loss_sum, byte_sum, token_count,
+                )
+            if probe_next_trainable:
+                next_loss = probed_next_ptl[:, next_co:next_co + next_cl].mean(dim=-1)
+                opt.zero_grad()
+                next_loss.sum().backward()
+                opt.step()
+            for ci in range(probe_next_ci + 1, num_chunks):
+                x, y, co, cl = _load_ttt_doc_chunk(
+                    all_tokens, doc_start, pred_len, num_chunks, ci, chunk_size, eval_seq_len, device
+                )
+                if ci < num_chunks - 1:
+                    with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+                        ptl = base_model(x, y, lora=lora)
+                else:
+                    with torch.no_grad(), torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+                        ptl = base_model(x, y, lora=lora)
+                with torch.no_grad():
+                    _accumulate_bpb(
+                        ptl, x, y, 0, co, cl,
+                        base_bytes_lut, has_leading_space_lut, is_boundary_token_lut,
+                        loss_sum, byte_sum, token_count,
+                    )
+                if ci < num_chunks - 1:
+                    step_loss = ptl[:, co:co + cl].mean(dim=-1)
+                    opt.zero_grad()
+                    step_loss.sum().backward()
+                    opt.step()
+        else:
+            skipped_docs += 1
+            lora.reset()
+            _reset_ttt_optimizer(opt)
+            _accumulate_bpb(
+                baseline_next_ptl, x_next, y_next, 0, next_co, next_cl,
+                base_bytes_lut, has_leading_space_lut, is_boundary_token_lut,
+                loss_sum, byte_sum, token_count,
+            )
+            for ci in range(probe_next_ci + 1, num_chunks):
+                x, y, co, cl = _load_ttt_doc_chunk(
+                    all_tokens, doc_start, pred_len, num_chunks, ci, chunk_size, eval_seq_len, device
+                )
+                with torch.no_grad(), torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+                    ptl = base_model(x, y, lora=lora)
+                _accumulate_bpb(
+                    ptl, x, y, 0, co, cl,
+                    base_bytes_lut, has_leading_space_lut, is_boundary_token_lut,
+                    loss_sum, byte_sum, token_count,
+                )
+
+    if dist.is_available() and dist.is_initialized():
+        dist.all_reduce(loss_sum, op=dist.ReduceOp.SUM)
+        dist.all_reduce(byte_sum, op=dist.ReduceOp.SUM)
+        dist.all_reduce(token_count, op=dist.ReduceOp.SUM)
+        count_stats = torch.tensor(
+            [total_docs, adapted_docs, skipped_docs, probe_positive_docs, probe_gain_count],
+            device=device,
+            dtype=torch.int64,
+        )
+        gain_stats = torch.tensor([probe_gain_sum], device=device, dtype=torch.float64)
+        dist.all_reduce(count_stats, op=dist.ReduceOp.SUM)
+        dist.all_reduce(gain_stats, op=dist.ReduceOp.SUM)
+        total_docs, adapted_docs, skipped_docs, probe_positive_docs, probe_gain_count = (
+            int(v) for v in count_stats.tolist()
+        )
+        probe_gain_sum = float(gain_stats.item())
+
+    if rank == 0:
+        mean_probe_gain = probe_gain_sum / probe_gain_count if probe_gain_count > 0 else 0.0
+        print(
+            f"ttt_benefit_gate_docs total:{total_docs} adapted:{adapted_docs} skipped:{skipped_docs} "
+            f"probe_positive:{probe_positive_docs} mean_probe_gain:{mean_probe_gain:.4f}"
+        )
+
+    val_loss = float(loss_sum.item() / token_count.item())
+    val_bpb = float((loss_sum.item() / math.log(2.0)) / byte_sum.item())
+    return val_loss, val_bpb
+
+def _eval_val_ttt_lora_standard(
+    args: Hyperparameters,
+    base_model: GPT,
+    rank: int,
+    world_size: int,
+    device: torch.device,
+    all_tokens: Tensor,
+    rank_docs: list[tuple[int, int]],
+    base_bytes_lut: Tensor,
+    has_leading_space_lut: Tensor,
+    is_boundary_token_lut: Tensor,
+) -> tuple[float, float]:
     chunk_size = args.ttt_chunk_size
     eval_seq_len = args.ttt_eval_seq_len
     batch_size = args.ttt_batch_size
@@ -1044,12 +1231,12 @@ def eval_val_ttt_lora(
 
             x = torch.zeros(bsz, context_size, dtype=torch.int64, device=device)
             y = torch.zeros(bsz, context_size, dtype=torch.int64, device=device)
-            doc_info = []  # (chunk_offset, chunk_len) per doc
+            doc_info = []
             for b in range(bsz):
                 if not active[b]:
                     doc_info.append((0, 0))
                     continue
-                ds, dl = batch[b]
+                ds, _ = batch[b]
                 ws, wl, co, cl = _compute_chunk_window(ci, pred_lens[b], num_chunks[b], chunk_size, eval_seq_len)
                 chunk = all_tokens[ds + ws: ds + ws + wl + 1]
                 toks = chunk.to(dtype=torch.int64, device=device)
@@ -1057,7 +1244,6 @@ def eval_val_ttt_lora(
                 y[b, :wl] = toks[1:]
                 doc_info.append((co, cl))
 
-            # Forward pass (keep grad graph alive only when we need to train)
             if needs_train:
                 with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
                     ptl = base_model(x, y, lora=cur_lora)
@@ -1065,7 +1251,6 @@ def eval_val_ttt_lora(
                 with torch.no_grad(), torch.autocast(device_type="cuda", dtype=torch.bfloat16):
                     ptl = base_model(x, y, lora=cur_lora)
 
-            # Score: accumulate loss and byte counts for BPB (before training on chunk)
             with torch.no_grad():
                 for b in range(bsz):
                     if not active[b]:
@@ -1083,7 +1268,6 @@ def eval_val_ttt_lora(
                             adapted_docs += int(doc_should_adapt[b])
                             skipped_docs += int(not doc_should_adapt[b])
 
-            # Train: one Adam step on the LoRA params using this chunk's loss
             if needs_train:
                 mask = torch.tensor(train_mask_values, device=device)
                 per_doc = ptl[:, chunk_offset:chunk_offset + chunk_size].mean(dim=-1)
@@ -1106,6 +1290,53 @@ def eval_val_ttt_lora(
     val_loss = float(loss_sum.item() / token_count.item())
     val_bpb = float((loss_sum.item() / math.log(2.0)) / byte_sum.item())
     return val_loss, val_bpb
+
+def eval_val_ttt_lora(
+    args: Hyperparameters,
+    base_model: GPT,
+    rank: int,
+    world_size: int,
+    device: torch.device,
+    base_bytes_lut: Tensor,
+    has_leading_space_lut: Tensor,
+    is_boundary_token_lut: Tensor,
+) -> tuple[float, float]:
+    """Evaluate with batched LoRA test-time training. Returns (val_loss, val_bpb)."""
+    # Load validation tokens and find document boundaries
+    files = sorted(glob.glob(args.val_files))
+    all_tokens = torch.cat([load_data_shard(Path(f)) for f in files])
+    if args.local_smoke_mode and args.local_val_max_seqs > 0:
+        max_tokens = args.local_val_max_seqs * args.train_seq_len + 1
+        all_tokens = all_tokens[: min(all_tokens.numel(), max_tokens)]
+    docs = _find_docs(all_tokens)
+
+    # Each rank takes a contiguous slice of documents
+    rank_docs = docs[(len(docs) * rank) // world_size : (len(docs) * (rank + 1)) // world_size]
+    if args.ttt_benefit_gate_enable:
+        return _eval_val_ttt_lora_benefit_gate(
+            args,
+            base_model,
+            rank,
+            world_size,
+            device,
+            all_tokens,
+            rank_docs,
+            base_bytes_lut,
+            has_leading_space_lut,
+            is_boundary_token_lut,
+        )
+    return _eval_val_ttt_lora_standard(
+        args,
+        base_model,
+        rank,
+        world_size,
+        device,
+        all_tokens,
+        rank_docs,
+        base_bytes_lut,
+        has_leading_space_lut,
+        is_boundary_token_lut,
+    )
 
 # -----------------------------
 # TRAINING

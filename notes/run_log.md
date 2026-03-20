@@ -279,3 +279,14 @@
     - `delta_loss=+0.0004`, `delta_bpb=+0.0003`
   - `norm_bias_fp16`
     - identical to baseline on this slice
+- Pilot-benefit gating in-memory smoke command:
+  ```bash
+  . .venv/bin/activate && \
+  PYTHONPATH=. \
+  python -u /tmp/pilot_benefit_inmemory.py
+  ```
+- Pilot-benefit gating in-memory smoke observed result:
+  - always-on TTT: `val_loss=6.9365`, `val_bpb=10.0726`
+  - raw-loss selective TTT: `val_loss=6.9365`, `val_bpb=10.0726`
+  - pilot-benefit gated TTT: `val_loss=6.9365`, `val_bpb=10.0726`
+  - pilot counters: `total=4`, `adapted=0`, `skipped=4`, `probe_positive=0`, `mean_probe_gain=0.0000`

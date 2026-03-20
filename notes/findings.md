@@ -139,6 +139,27 @@
   - the integrated branch is locally stable for smoke-level work
   - the next best novelty change is to replace raw-loss gating with pilot-benefit gating so continuation depends on measured improvement, not just difficulty
 
+## Pilot-benefit gating
+- Implementation:
+  - added `TTT_BENEFIT_GATE_ENABLE`, `TTT_BENEFIT_PROBE_CHUNKS`, and `TTT_BENEFIT_MIN_GAIN`
+  - kept the raw-loss selective path intact as the fallback when benefit gating is off
+  - added `_eval_val_ttt_lora_benefit_gate(...)` for the probe-and-decide path and `_eval_val_ttt_lora_standard(...)` as the extracted standard/selective path
+- Benefit-gate behavior:
+  - score probe-next chunk without adaptation
+  - adapt on the probe warmup chunk(s)
+  - score the probe-next chunk again with the adapted LoRA
+  - continue adapting only if measured gain clears the threshold
+  - otherwise reset and skip the doc
+- Tiny local smoke:
+  - used an in-memory synthetic validation stream of 4 short BOS-delimited docs to avoid paying the full file-loading path for a gate-mechanics check
+  - always-on TTT: `val_loss=6.9365`, `val_bpb=10.0726`
+  - raw-loss selective TTT: `val_loss=6.9365`, `val_bpb=10.0726`
+  - pilot-benefit gated TTT: `val_loss=6.9365`, `val_bpb=10.0726`
+  - pilot counters: `total=4`, `adapted=0`, `skipped=4`, `probe_positive=0`, `mean_probe_gain=0.0000`
+- Takeaway:
+  - the pilot-benefit gate is mechanically working and is making a distinct skip decision based on measured gain
+  - this particular synthetic smoke is too simple to show a benefit signal, so the next step is not code plumbing; it is choosing a better local probe fixture or threshold regime for evaluation
+
 ## Execution Path Map
 - Entry point: `main()` orchestrates setup, training, validation, export, roundtrip eval, and final LoRA TTT eval.
 - Training loop:

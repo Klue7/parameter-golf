@@ -1,0 +1,4 @@
+case:always_on_ttt val_loss:6.9365 val_bpb:10.0726
+case:raw_loss_selective_ttt val_loss:6.9365 val_bpb:10.0726
+ttt_benefit_gate_docs total:4 adapted:0 skipped:4 probe_positive:0 mean_probe_gain:0.0000
+case:pilot_benefit_gated_ttt val_loss:6.9365 val_bpb:10.0726
