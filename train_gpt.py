@@ -389,6 +389,11 @@ INT8_KEEP_FLOAT_FP32_NAME_PATTERNS = tuple(
     ).split(",")
     if pattern
 )
+INT8_EXTRA_KEEP_FLOAT_PATTERNS = tuple(
+    pattern
+    for pattern in os.environ.get("INT8_EXTRA_KEEP_FLOAT_PATTERNS", "").split(",")
+    if pattern
+)
 INT8_KEEP_FLOAT_MAX_NUMEL = 65_536
 INT8_KEEP_FLOAT_STORE_DTYPE = torch.float16
 INT8_KEEP_TOK_EMB_FP16 = bool(int(os.environ.get("INT8_KEEP_TOK_EMB_FP16", "0")))
@@ -399,8 +404,11 @@ INT8_CLIP_Q = INT8_CLIP_PERCENTILE / 100.0
 def tensor_nbytes(t: Tensor) -> int:
     return int(t.numel()) * int(t.element_size())
 
+def name_matches_any_pattern(name: str, patterns: tuple[str, ...]) -> bool:
+    return any(pattern in name for pattern in patterns)
+
 def keep_float_tensor(name: str, t: Tensor, passthrough_orig_dtypes: dict[str, str]) -> Tensor:
-    if any(pattern in name for pattern in INT8_KEEP_FLOAT_FP32_NAME_PATTERNS):
+    if name_matches_any_pattern(name, INT8_KEEP_FLOAT_FP32_NAME_PATTERNS):
         return t.float().contiguous()
     if t.dtype in {torch.float32, torch.bfloat16}:
         passthrough_orig_dtypes[name] = str(t.dtype).removeprefix("torch.")
@@ -461,7 +469,11 @@ def quantize_state_dict_int8(state_dict: dict[str, Tensor]):
         # fp32/bf16 passthrough tensors to fp16 so metadata does not dominate size.
         # Optionally keep the tied embedding in fp16 to reduce roundtrip damage on
         # the shared input/output head without changing default export behavior.
-        if t.numel() <= INT8_KEEP_FLOAT_MAX_NUMEL or (INT8_KEEP_TOK_EMB_FP16 and name == "tok_emb.weight"):
+        if (
+            t.numel() <= INT8_KEEP_FLOAT_MAX_NUMEL
+            or (INT8_KEEP_TOK_EMB_FP16 and name == "tok_emb.weight")
+            or name_matches_any_pattern(name, INT8_EXTRA_KEEP_FLOAT_PATTERNS)
+        ):
             kept = keep_float_tensor(name, t, passthrough_orig_dtypes)
             passthrough[name] = kept
             stats["int8_payload_bytes"] += tensor_nbytes(kept)

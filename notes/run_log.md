@@ -242,3 +242,40 @@
     - pre-quant: `val_loss=6.9352`, `val_bpb=4.0537`
     - post-dequant: `val_loss=6.9352`, `val_bpb=4.0537`
     - delta: effectively zero on this slice
+- Quantization sensitivity sweep command:
+  ```bash
+  . .venv/bin/activate && \
+  PYTHONPATH=. \
+  DATA_PATH=./data/datasets/fineweb10B_sp1024 \
+  TOKENIZER_PATH=./data/tokenizers/fineweb_1024_bpe.model \
+  VOCAB_SIZE=1024 \
+  LOCAL_SMOKE_MODE=1 \
+  LOCAL_VAL_MAX_SEQS=64 \
+  TRAIN_SEQ_LEN=256 \
+  VAL_BATCH_SIZE=2048 \
+  NUM_LAYERS=4 \
+  MODEL_DIM=256 \
+  NUM_HEADS=4 \
+  NUM_KV_HEADS=2 \
+  MLP_MULT=2 \
+  EVAL_STRIDE=64 \
+  EVAL_BATCH_SEQS=8 \
+  python scripts/local_quant_sensitivity.py
+  ```
+- Quantization sensitivity sweep observed result:
+  - `tok_emb_fp16`
+    - `payload_bytes=3170368`, `extra_bytes=260096`
+    - pre `val_loss=6.9352`, `val_bpb=4.0537`
+    - post `val_loss=6.9352`, `val_bpb=4.0537`
+    - delta effectively zero
+    - `preserved_bpb_vs_baseline=+0.0003`
+    - `preserved_bpb_per_extra_byte=9.82e-10`
+  - `tok_emb_plus_norm_bias_fp16`
+    - identical to `tok_emb_fp16` on this slice
+  - `baseline_current_export`
+    - `payload_bytes=2910272`
+    - pre `val_loss=6.9352`, `val_bpb=4.0537`
+    - post `val_loss=6.9356`, `val_bpb=4.0539`
+    - `delta_loss=+0.0004`, `delta_bpb=+0.0003`
+  - `norm_bias_fp16`
+    - identical to baseline on this slice

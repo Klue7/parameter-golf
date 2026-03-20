@@ -96,6 +96,34 @@
   - keeping `tok_emb.weight` in fp16 removes the measurable local roundtrip regression
   - the tradeoff is an extra `260096` payload bytes before compression, so this should stay env-gated while we measure final artifact pressure on stronger runs
 
+## Quantization importance map
+- Setup:
+  - local sensitivity sweep via `scripts/local_quant_sensitivity.py`
+  - same seed, same freshly initialized tiny model, same `LOCAL_VAL_MAX_SEQS=64` subset
+  - same eval path for all cases: `EVAL_STRIDE=64`, `EVAL_BATCH_SEQS=8`
+  - baseline already includes the default control-tensor fp32 passthroughs from the root export path
+- Ranked results:
+  - `tok_emb_fp16`
+    - payload `3170368` bytes, extra `260096`
+    - pre `6.9352 / 4.0537`, post `6.9352 / 4.0537`
+    - roundtrip delta effectively zero
+    - BPB preserved vs baseline: `+0.0003`
+    - preserved BPB per extra byte: `9.82e-10`
+  - `tok_emb_plus_norm_bias_fp16`
+    - identical to `tok_emb_fp16` on this slice
+    - adding `norm,bias` passthrough on top of `tok_emb` changed neither payload nor quality
+  - `baseline_current_export`
+    - payload `2910272` bytes
+    - pre `6.9352 / 4.0537`, post `6.9356 / 4.0539`
+    - roundtrip delta: `+0.0004 loss`, `+0.0003 bpb`
+  - `norm_bias_fp16`
+    - identical to baseline on this slice
+    - no extra bytes, no quality change
+- Takeaway:
+  - `tok_emb.weight` is the only clearly high-value protected tensor group in this first sweep
+  - broad `norm,bias` passthrough does not buy anything measurable here
+  - the default control-tensor protections appear sufficient for this tiny setup, so the next useful map expansion should target other large, semantically important tensors rather than more low-dimensional groups
+
 ## Execution Path Map
 - Entry point: `main()` orchestrates setup, training, validation, export, roundtrip eval, and final LoRA TTT eval.
 - Training loop:
