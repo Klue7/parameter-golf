@@ -228,6 +228,57 @@
   - the useful threshold range is around the median to upper-quartile band, roughly `0.001` to `0.0036`
   - pilot-benefit gating is a better research path than raw-loss gating because it exposes a real gain distribution and a controllable adapt/skip tradeoff, but on this slice it is not yet outperforming either always-on TTT or the current raw-loss gate on BPB
 
+## Warmup-loss vs probe-gain analysis
+- Fixture update:
+  - reran the broadened 12-doc real-doc fixture with one shared base model snapshot for all cases, so always-on, raw-loss, and pilot-benefit results are directly comparable
+  - local limitation still applies: only `fineweb_val_000000.bin` is present, so this is length-diverse but not shard-diverse
+- Summary stats:
+  - warmup loss:
+    - `min=6.920223`
+    - `max=6.939462`
+    - `mean=6.931870`
+    - `median=6.932656`
+  - probe gain:
+    - `min=0.000767`
+    - `p25=0.001706`
+    - `median=0.002220`
+    - `p75=0.003872`
+    - `max=0.009502`
+    - `mean=0.003297`
+  - warmup-loss / probe-gain correlation:
+    - `pearson=-0.055`
+- Interpretation:
+  - warmup loss does not predict benefit well enough to use alone as the main gating signal on this slice
+  - the near-zero correlation means "harder by warmup loss" and "benefits more from probe adaptation" are effectively different signals here
+- Disagreement cases:
+  - raw-loss skipped docs that showed meaningful probe gain:
+    - `fineweb_val_000000.bin#3` (`len=1759`, `warmup_loss=6.920223`, `probe_gain=0.005778`)
+    - `fineweb_val_000000.bin#8` (`len=1570`, `warmup_loss=6.927423`, `probe_gain=0.002009`)
+  - raw-loss adapted docs with comparatively low probe gain:
+    - `fineweb_val_000000.bin#11` (`len=1183`, `warmup_loss=6.939462`, `probe_gain=0.001667`)
+    - `fineweb_val_000000.bin#13` (`len=867`, `warmup_loss=6.933427`, `probe_gain=0.001515`)
+    - `fineweb_val_000000.bin#15` (`len=532`, `warmup_loss=6.933305`, `probe_gain=0.001719`)
+- Quantile-gated pilot results on the paired-weight run:
+  - raw-loss selective:
+    - `val_loss=6.9267`, `val_bpb=4.0038`
+    - `adapted=0`, `skipped=12`
+  - pilot-benefit `p25` (`0.001706`):
+    - `val_loss=6.9286`, `val_bpb=4.0050`
+    - `adapted=9`, `skipped=3`
+  - pilot-benefit `median` (`0.002220`):
+    - `val_loss=6.9310`, `val_bpb=4.0064`
+    - `adapted=6`, `skipped=6`
+  - pilot-benefit `p75` (`0.003872`):
+    - `val_loss=6.9317`, `val_bpb=4.0067`
+    - `adapted=4`, `skipped=8`
+- Recommendation:
+  - hybrid gating is justified as a research direction because the two signals disagree materially and raw-loss alone is missing high-gain docs
+  - the hybrid should be asymmetric and low-cost:
+    - keep raw-loss as a cheap first-pass feature only
+    - use the probe as the decisive signal for borderline or budgeted docs
+    - do not let warmup loss alone force final adapt decisions until a stronger correlation appears on a broader fixture
+  - the most promising current benefit thresholds are around the lower-middle part of the distribution, roughly `0.0017` to `0.0022`, because that is where the gate first becomes selective without collapsing into the harsh `p75` regime
+
 ## Execution Path Map
 - Entry point: `main()` orchestrates setup, training, validation, export, roundtrip eval, and final LoRA TTT eval.
 - Training loop:

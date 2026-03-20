@@ -382,3 +382,54 @@
     - `val_loss=6.9312`, `val_bpb=4.0065`
     - `total_docs=12`, `adapted_docs=2`, `skipped_docs=10`
     - `probe_positive_docs=12`, `mean_probe_gain=0.003008`
+- Warmup-loss vs probe-gain analysis command:
+  ```bash
+  . .venv/bin/activate && \
+  PYTHONPATH=. \
+  DATA_PATH=./data/datasets/fineweb10B_sp1024 \
+  TOKENIZER_PATH=./data/tokenizers/fineweb_1024_bpe.model \
+  VOCAB_SIZE=1024 \
+  TRAIN_SEQ_LEN=256 \
+  VAL_BATCH_SIZE=1024 \
+  NUM_LAYERS=2 \
+  MODEL_DIM=64 \
+  NUM_HEADS=2 \
+  NUM_KV_HEADS=1 \
+  MLP_MULT=2 \
+  TTT_LORA_RANK=4 \
+  TTT_CHUNK_SIZE=256 \
+  TTT_EVAL_SEQ_LEN=256 \
+  TTT_SURPRISE_THRESHOLD=6.93 \
+  TTT_SURPRISE_WARMUP_CHUNKS=1 \
+  TTT_BENEFIT_PROBE_CHUNKS=1 \
+  python -u scripts/local_ttt_real_doc_fixture.py | tee logs/local_ttt_real_doc_fixture.txt
+  ```
+- Warmup-loss vs probe-gain analysis observed result:
+  - paired-weight fixture:
+    - reused one base model snapshot across all cases
+    - sampled `12` docs across short, medium, and long buckets from `fineweb_val_000000.bin`
+    - total tokens: `9554`
+  - always-on TTT:
+    - `val_loss=6.9281`, `val_bpb=4.0047`
+    - `total_docs=12`, `adapted_docs=12`, `skipped_docs=0`
+  - raw-loss selective TTT:
+    - `val_loss=6.9267`, `val_bpb=4.0038`
+    - `total_docs=12`, `adapted_docs=0`, `skipped_docs=12`
+  - warmup-loss summary:
+    - `min=6.920223`, `median=6.932656`, `max=6.939462`, `mean=6.931870`
+  - probe-gain summary:
+    - `min=0.000767`, `p25=0.001706`, `median=0.002220`, `p75=0.003872`, `max=0.009502`, `mean=0.003297`
+    - `correlation_with_warmup_loss=-0.055042`
+  - disagreement counts:
+    - `p25`: `4`
+    - `median`: `5`
+    - `p75`: `8`
+  - pilot-benefit `p25` threshold `0.001706`:
+    - `val_loss=6.9286`, `val_bpb=4.0050`
+    - `total_docs=12`, `adapted_docs=9`, `skipped_docs=3`
+  - pilot-benefit `median` threshold `0.002220`:
+    - `val_loss=6.9310`, `val_bpb=4.0064`
+    - `total_docs=12`, `adapted_docs=6`, `skipped_docs=6`
+  - pilot-benefit `p75` threshold `0.003872`:
+    - `val_loss=6.9317`, `val_bpb=4.0067`
+    - `total_docs=12`, `adapted_docs=4`, `skipped_docs=8`
