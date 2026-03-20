@@ -185,6 +185,49 @@
   - the current best threshold is a four-way tie across `0.0`, `1e-4`, `5e-4`, and `1e-3`
   - this path is worth carrying forward, but the next experiment should widen the gain threshold range or use a more diverse real-doc fixture to induce an actual adapt/skip split
 
+## Pilot-benefit gain distribution
+- Fixture:
+  - broadened to `12` real docs sampled across short, medium, and long buckets
+  - local constraint: only one validation shard is present in this workspace, so all samples still come from `fineweb_val_000000.bin`
+  - selected docs:
+    - short: `(2, 331)`, `(7, 408)`, `(10, 301)`, `(17, 306)`
+    - medium: `(0, 523)`, `(5, 515)`, `(13, 867)`, `(15, 532)`
+    - long: `(1, 1259)`, `(3, 1759)`, `(8, 1570)`, `(11, 1183)`
+  - total fixture tokens: `9554`
+- Probe-gain distribution:
+  - per-doc gains:
+    - `0.007345`, `0.005808`, `0.000555`, `0.000903`, `0.003368`, `0.001942`, `0.004407`, `0.001240`, `0.000649`, `0.000751`, `0.000234`, `0.000395`
+  - summary stats:
+    - `min=0.000234`
+    - `p25=0.000626`
+    - `median=0.001071`
+    - `p75=0.003628`
+    - `max=0.007345`
+    - `mean=0.002300`
+- Quantile threshold sweep:
+  - always-on TTT:
+    - `val_loss=6.9276`, `val_bpb=4.0044`
+    - `adapted=12`, `skipped=0`
+  - raw-loss selective TTT:
+    - `val_loss=6.9268`, `val_bpb=4.0039`
+    - `adapted=0`, `skipped=12`
+  - pilot-benefit `p25` (`0.000626`):
+    - `val_loss=6.9278`, `val_bpb=4.0045`
+    - `adapted=12`, `skipped=0`
+    - `probe_positive=12`, `mean_probe_gain=0.003453`
+  - pilot-benefit `median` (`0.001071`):
+    - `val_loss=6.9286`, `val_bpb=4.0050`
+    - `adapted=8`, `skipped=4`
+    - `probe_positive=12`, `mean_probe_gain=0.002757`
+  - pilot-benefit `p75` (`0.003628`):
+    - `val_loss=6.9312`, `val_bpb=4.0065`
+    - `adapted=2`, `skipped=10`
+    - `probe_positive=12`, `mean_probe_gain=0.003008`
+- Takeaway:
+  - the benefit gate can now split docs meaningfully once thresholds come from the observed gain distribution
+  - the useful threshold range is around the median to upper-quartile band, roughly `0.001` to `0.0036`
+  - pilot-benefit gating is a better research path than raw-loss gating because it exposes a real gain distribution and a controllable adapt/skip tradeoff, but on this slice it is not yet outperforming either always-on TTT or the current raw-loss gate on BPB
+
 ## Execution Path Map
 - Entry point: `main()` orchestrates setup, training, validation, export, roundtrip eval, and final LoRA TTT eval.
 - Training loop:

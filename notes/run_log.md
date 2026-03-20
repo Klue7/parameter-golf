@@ -334,3 +334,51 @@
     - same as gain `0.0`
   - pilot-benefit gain `1e-3`:
     - same as gain `0.0`
+- Broadened real-doc gain-distribution sweep command:
+  ```bash
+  . .venv/bin/activate && \
+  PYTHONPATH=. \
+  DATA_PATH=./data/datasets/fineweb10B_sp1024 \
+  TOKENIZER_PATH=./data/tokenizers/fineweb_1024_bpe.model \
+  VOCAB_SIZE=1024 \
+  TRAIN_SEQ_LEN=256 \
+  VAL_BATCH_SIZE=1024 \
+  NUM_LAYERS=2 \
+  MODEL_DIM=64 \
+  NUM_HEADS=2 \
+  NUM_KV_HEADS=1 \
+  MLP_MULT=2 \
+  TTT_LORA_RANK=4 \
+  TTT_CHUNK_SIZE=256 \
+  TTT_EVAL_SEQ_LEN=256 \
+  TTT_SURPRISE_THRESHOLD=6.93 \
+  TTT_SURPRISE_WARMUP_CHUNKS=1 \
+  TTT_BENEFIT_PROBE_CHUNKS=1 \
+  python -u scripts/local_ttt_real_doc_fixture.py | tee logs/local_ttt_real_doc_fixture.txt
+  ```
+- Broadened real-doc gain-distribution sweep observed result:
+  - fixture:
+    - local shard count: `1`
+    - sampled `12` docs across short, medium, and long buckets from `fineweb_val_000000.bin`
+    - total tokens: `9554`
+  - gain distribution:
+    - per-doc gains: `0.007345`, `0.005808`, `0.000555`, `0.000903`, `0.003368`, `0.001942`, `0.004407`, `0.001240`, `0.000649`, `0.000751`, `0.000234`, `0.000395`
+    - `min=0.000234`, `p25=0.000626`, `median=0.001071`, `p75=0.003628`, `max=0.007345`, `mean=0.002300`
+  - always-on TTT:
+    - `val_loss=6.9276`, `val_bpb=4.0044`
+    - `total_docs=12`, `adapted_docs=12`, `skipped_docs=0`
+  - raw-loss selective TTT:
+    - `val_loss=6.9268`, `val_bpb=4.0039`
+    - `total_docs=12`, `adapted_docs=0`, `skipped_docs=12`
+  - pilot-benefit `p25` threshold `0.000626`:
+    - `val_loss=6.9278`, `val_bpb=4.0045`
+    - `total_docs=12`, `adapted_docs=12`, `skipped_docs=0`
+    - `probe_positive_docs=12`, `mean_probe_gain=0.003453`
+  - pilot-benefit `median` threshold `0.001071`:
+    - `val_loss=6.9286`, `val_bpb=4.0050`
+    - `total_docs=12`, `adapted_docs=8`, `skipped_docs=4`
+    - `probe_positive_docs=12`, `mean_probe_gain=0.002757`
+  - pilot-benefit `p75` threshold `0.003628`:
+    - `val_loss=6.9312`, `val_bpb=4.0065`
+    - `total_docs=12`, `adapted_docs=2`, `skipped_docs=10`
+    - `probe_positive_docs=12`, `mean_probe_gain=0.003008`

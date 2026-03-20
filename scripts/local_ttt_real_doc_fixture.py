@@ -13,10 +13,6 @@ import train_gpt as tg
 
 
 SELECTIVE_RE = re.compile(r"ttt_selective_docs total:(\d+) adapted:(\d+) skipped:(\d+)")
-BENEFIT_RE = re.compile(
-    r"ttt_benefit_gate_docs total:(\d+) adapted:(\d+) skipped:(\d+) "
-    r"probe_positive:(\d+) mean_probe_gain:([0-9eE+\-.]+)"
-)
 
 
 def build_model(args, device: torch.device) -> tg.GPT:
@@ -42,37 +38,61 @@ def build_model(args, device: torch.device) -> tg.GPT:
     return model
 
 
-def load_real_doc_fixture(
-    shard_path: Path,
-    min_doc_tokens: int,
-    max_doc_tokens: int,
-    doc_count: int,
-) -> tuple[torch.Tensor, list[tuple[int, int]], list[tuple[int, int]]]:
-    shard_tokens = tg.load_data_shard(shard_path).to(dtype=torch.int64)
-    source_docs = tg._find_docs(shard_tokens, include_next_bos=False)
-    selected: list[tuple[int, int]] = []
-    selected_ix: list[int] = []
-    for idx, (start, doc_len) in enumerate(source_docs):
-        if min_doc_tokens <= doc_len <= max_doc_tokens:
-            selected.append((start, doc_len))
-            selected_ix.append(idx)
-            if len(selected) >= doc_count:
+def select_real_docs(
+    shard_paths: list[Path],
+    bucket_specs: list[tuple[str, int, int, int]],
+) -> tuple[torch.Tensor, list[tuple[int, int]], list[dict[str, object]]]:
+    selected_chunks: list[torch.Tensor] = []
+    selected_meta: list[dict[str, object]] = []
+
+    for shard_path in shard_paths:
+        shard_tokens = tg.load_data_shard(shard_path).to(dtype=torch.int64)
+        source_docs = tg._find_docs(shard_tokens, include_next_bos=False)
+        bucket_hits: dict[str, int] = {name: 0 for name, _, _, _ in bucket_specs}
+        target_hits = {name: count for name, _, _, count in bucket_specs}
+
+        for doc_idx, (start, doc_len) in enumerate(source_docs):
+            for bucket_name, lo, hi, _ in bucket_specs:
+                if bucket_hits[bucket_name] >= target_hits[bucket_name]:
+                    continue
+                if lo <= doc_len <= hi:
+                    selected_chunks.append(shard_tokens[start:start + doc_len])
+                    selected_meta.append(
+                        {
+                            "bucket": bucket_name,
+                            "shard": shard_path.name,
+                            "doc_idx": doc_idx,
+                            "doc_len": doc_len,
+                        }
+                    )
+                    bucket_hits[bucket_name] += 1
+                    break
+            if all(bucket_hits[name] >= target_hits[name] for name, _, _, _ in bucket_specs):
                 break
-    if len(selected) < doc_count:
-        raise RuntimeError(
-            f"Only found {len(selected)} docs in {shard_path} matching "
-            f"{min_doc_tokens}<={max_doc_tokens} across requested {doc_count}"
-        )
-    fixture_tokens = torch.cat([shard_tokens[start:start + doc_len] for start, doc_len in selected]).contiguous()
+        if all(
+            sum(meta["bucket"] == name for meta in selected_meta) >= target_hits[name]
+            for name in target_hits
+        ):
+            break
+
+    missing = [
+        name
+        for name, _, _, count in bucket_specs
+        if sum(meta["bucket"] == name for meta in selected_meta) < count
+    ]
+    if missing:
+        raise RuntimeError(f"Could not satisfy fixture bucket counts for: {missing}")
+
+    fixture_tokens = torch.cat(selected_chunks).contiguous()
     fixture_docs = tg._find_docs(fixture_tokens)
-    if len(fixture_docs) != len(selected):
-        raise RuntimeError(f"Expected {len(selected)} docs after concatenation, got {len(fixture_docs)}")
-    return fixture_tokens, fixture_docs, list(zip(selected_ix, [doc_len for _, doc_len in selected], strict=True))
+    if len(fixture_docs) != len(selected_meta):
+        raise RuntimeError(f"Expected {len(selected_meta)} docs after concatenation, got {len(fixture_docs)}")
+    return fixture_tokens, fixture_docs, selected_meta
 
 
-def run_case(
-    name: str,
-    mode: str,
+def run_standard_case(
+    args,
+    device: torch.device,
     env_updates: dict[str, str],
     fixture_tokens: torch.Tensor,
     fixture_docs: list[tuple[int, int]],
@@ -82,86 +102,44 @@ def run_case(
 ) -> dict[str, object]:
     saved = {
         key: os.environ.get(key)
-        for key in (
-            "TTT_SELECTIVE_ENABLE",
-            "TTT_SURPRISE_THRESHOLD",
-            "TTT_SURPRISE_WARMUP_CHUNKS",
-            "TTT_BENEFIT_GATE_ENABLE",
-            "TTT_BENEFIT_PROBE_CHUNKS",
-            "TTT_BENEFIT_MIN_GAIN",
-        )
+        for key in ("TTT_SELECTIVE_ENABLE", "TTT_SURPRISE_THRESHOLD", "TTT_SURPRISE_WARMUP_CHUNKS")
     }
     try:
         for key in saved:
             os.environ.pop(key, None)
         os.environ.update(env_updates)
-
-        args = tg.Hyperparameters()
-        device = torch.device("cuda")
-        random.seed(args.seed)
-        np.random.seed(args.seed)
-        torch.manual_seed(args.seed)
-        torch.cuda.manual_seed_all(args.seed)
-        torch.backends.cuda.matmul.allow_tf32 = True
-        torch.backends.cudnn.allow_tf32 = True
-
-        model = build_model(args, device)
+        std_args = tg.Hyperparameters()
+        model = build_model(std_args, device)
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            if mode == "benefit":
-                val_loss, val_bpb = tg._eval_val_ttt_lora_benefit_gate(
-                    args,
-                    model,
-                    0,
-                    1,
-                    device,
-                    fixture_tokens,
-                    fixture_docs,
-                    base_bytes_lut,
-                    has_leading_space_lut,
-                    is_boundary_token_lut,
-                )
-            else:
-                val_loss, val_bpb = tg._eval_val_ttt_lora_standard(
-                    args,
-                    model,
-                    0,
-                    1,
-                    device,
-                    fixture_tokens,
-                    fixture_docs,
-                    base_bytes_lut,
-                    has_leading_space_lut,
-                    is_boundary_token_lut,
-                )
+            val_loss, val_bpb = tg._eval_val_ttt_lora_standard(
+                std_args,
+                model,
+                0,
+                1,
+                device,
+                fixture_tokens,
+                fixture_docs,
+                base_bytes_lut,
+                has_leading_space_lut,
+                is_boundary_token_lut,
+            )
         captured = buf.getvalue().strip()
         total_docs = len(fixture_docs)
-        adapted_docs = total_docs if mode == "standard" and env_updates.get("TTT_SELECTIVE_ENABLE", "0") == "0" else 0
+        adapted_docs = total_docs if env_updates.get("TTT_SELECTIVE_ENABLE", "0") == "0" else 0
         skipped_docs = 0 if adapted_docs == total_docs else total_docs
-        probe_positive_docs = 0
-        mean_probe_gain = 0.0
-        if captured:
-            selective_match = SELECTIVE_RE.search(captured)
-            benefit_match = BENEFIT_RE.search(captured)
-            if selective_match:
-                total_docs, adapted_docs, skipped_docs = (int(v) for v in selective_match.groups())
-            elif benefit_match:
-                total_docs = int(benefit_match.group(1))
-                adapted_docs = int(benefit_match.group(2))
-                skipped_docs = int(benefit_match.group(3))
-                probe_positive_docs = int(benefit_match.group(4))
-                mean_probe_gain = float(benefit_match.group(5))
+        selective_match = SELECTIVE_RE.search(captured)
+        if selective_match:
+            total_docs, adapted_docs, skipped_docs = (int(v) for v in selective_match.groups())
         return {
-            "case": name,
-            "mode": mode,
-            "gain_threshold": env_updates.get("TTT_BENEFIT_MIN_GAIN", "-"),
             "val_loss": float(val_loss),
             "val_bpb": float(val_bpb),
             "total_docs": total_docs,
             "adapted_docs": adapted_docs,
             "skipped_docs": skipped_docs,
-            "probe_positive_docs": probe_positive_docs,
-            "mean_probe_gain": mean_probe_gain,
+            "probe_positive_docs": 0,
+            "mean_probe_gain": 0.0,
+            "probe_gains": [],
         }
     finally:
         for key, value in saved.items():
@@ -171,85 +149,295 @@ def run_case(
                 os.environ[key] = value
 
 
+def run_benefit_case(
+    args,
+    device: torch.device,
+    gain_threshold: float,
+    fixture_tokens: torch.Tensor,
+    fixture_docs: list[tuple[int, int]],
+    base_bytes_lut: torch.Tensor,
+    has_leading_space_lut: torch.Tensor,
+    is_boundary_token_lut: torch.Tensor,
+) -> dict[str, object]:
+    model = build_model(args, device)
+    model.eval()
+    for p in model.parameters():
+        p.requires_grad_(False)
+
+    probe_chunks = max(args.ttt_benefit_probe_chunks, 1)
+    chunk_size = args.ttt_chunk_size
+    eval_seq_len = args.ttt_eval_seq_len
+
+    lora = tg.BatchedTTTLoRA(1, model, args.ttt_lora_rank).to(device)
+    opt = tg._build_ttt_optimizer(lora, args)
+
+    loss_sum = torch.zeros((), device=device, dtype=torch.float64)
+    byte_sum = torch.zeros((), device=device, dtype=torch.float64)
+    token_count = torch.zeros((), device=device, dtype=torch.float64)
+
+    total_docs = len(fixture_docs)
+    adapted_docs = 0
+    skipped_docs = 0
+    probe_positive_docs = 0
+    probe_gains: list[float] = []
+
+    for doc_start, doc_len in fixture_docs:
+        lora.reset()
+        tg._reset_ttt_optimizer(opt)
+
+        pred_len = doc_len - 1
+        num_chunks = (pred_len + chunk_size - 1) // chunk_size
+        if num_chunks <= 0:
+            skipped_docs += 1
+            continue
+
+        probe_train_chunks = min(probe_chunks, max(num_chunks - 1, 0))
+        if probe_train_chunks <= 0:
+            skipped_docs += 1
+            for ci in range(num_chunks):
+                x, y, co, cl = tg._load_ttt_doc_chunk(
+                    fixture_tokens, doc_start, pred_len, num_chunks, ci, chunk_size, eval_seq_len, device
+                )
+                with torch.no_grad(), torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+                    ptl = model(x, y, lora=lora)
+                tg._accumulate_bpb(
+                    ptl, x, y, 0, co, cl,
+                    base_bytes_lut, has_leading_space_lut, is_boundary_token_lut,
+                    loss_sum, byte_sum, token_count,
+                )
+            continue
+
+        probe_next_ci = probe_train_chunks
+        x_next, y_next, next_co, next_cl = tg._load_ttt_doc_chunk(
+            fixture_tokens, doc_start, pred_len, num_chunks, probe_next_ci, chunk_size, eval_seq_len, device
+        )
+        with torch.no_grad(), torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+            baseline_next_ptl = model(x_next, y_next, lora=lora)
+        baseline_next_loss = float(baseline_next_ptl[0, next_co:next_co + next_cl].mean().item())
+
+        for ci in range(probe_train_chunks):
+            x, y, co, cl = tg._load_ttt_doc_chunk(
+                fixture_tokens, doc_start, pred_len, num_chunks, ci, chunk_size, eval_seq_len, device
+            )
+            with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+                ptl = model(x, y, lora=lora)
+            with torch.no_grad():
+                tg._accumulate_bpb(
+                    ptl, x, y, 0, co, cl,
+                    base_bytes_lut, has_leading_space_lut, is_boundary_token_lut,
+                    loss_sum, byte_sum, token_count,
+                )
+            probe_loss = ptl[:, co:co + cl].mean(dim=-1)
+            opt.zero_grad()
+            probe_loss.sum().backward()
+            opt.step()
+
+        probe_next_trainable = probe_next_ci < num_chunks - 1
+        if probe_next_trainable:
+            with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+                probed_next_ptl = model(x_next, y_next, lora=lora)
+        else:
+            with torch.no_grad(), torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+                probed_next_ptl = model(x_next, y_next, lora=lora)
+        probed_next_loss = float(probed_next_ptl[0, next_co:next_co + next_cl].mean().item())
+        probe_gain = baseline_next_loss - probed_next_loss
+        probe_gains.append(probe_gain)
+        if probe_gain > 0.0:
+            probe_positive_docs += 1
+
+        if probe_gain >= gain_threshold:
+            adapted_docs += 1
+            with torch.no_grad():
+                tg._accumulate_bpb(
+                    probed_next_ptl, x_next, y_next, 0, next_co, next_cl,
+                    base_bytes_lut, has_leading_space_lut, is_boundary_token_lut,
+                    loss_sum, byte_sum, token_count,
+                )
+            if probe_next_trainable:
+                next_loss = probed_next_ptl[:, next_co:next_co + next_cl].mean(dim=-1)
+                opt.zero_grad()
+                next_loss.sum().backward()
+                opt.step()
+            for ci in range(probe_next_ci + 1, num_chunks):
+                x, y, co, cl = tg._load_ttt_doc_chunk(
+                    fixture_tokens, doc_start, pred_len, num_chunks, ci, chunk_size, eval_seq_len, device
+                )
+                if ci < num_chunks - 1:
+                    with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+                        ptl = model(x, y, lora=lora)
+                else:
+                    with torch.no_grad(), torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+                        ptl = model(x, y, lora=lora)
+                with torch.no_grad():
+                    tg._accumulate_bpb(
+                        ptl, x, y, 0, co, cl,
+                        base_bytes_lut, has_leading_space_lut, is_boundary_token_lut,
+                        loss_sum, byte_sum, token_count,
+                    )
+                if ci < num_chunks - 1:
+                    step_loss = ptl[:, co:co + cl].mean(dim=-1)
+                    opt.zero_grad()
+                    step_loss.sum().backward()
+                    opt.step()
+        else:
+            skipped_docs += 1
+            lora.reset()
+            tg._reset_ttt_optimizer(opt)
+            tg._accumulate_bpb(
+                baseline_next_ptl, x_next, y_next, 0, next_co, next_cl,
+                base_bytes_lut, has_leading_space_lut, is_boundary_token_lut,
+                loss_sum, byte_sum, token_count,
+            )
+            for ci in range(probe_next_ci + 1, num_chunks):
+                x, y, co, cl = tg._load_ttt_doc_chunk(
+                    fixture_tokens, doc_start, pred_len, num_chunks, ci, chunk_size, eval_seq_len, device
+                )
+                with torch.no_grad(), torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+                    ptl = model(x, y, lora=lora)
+                tg._accumulate_bpb(
+                    ptl, x, y, 0, co, cl,
+                    base_bytes_lut, has_leading_space_lut, is_boundary_token_lut,
+                    loss_sum, byte_sum, token_count,
+                )
+
+    gain_np = np.asarray(probe_gains, dtype=np.float64) if probe_gains else np.asarray([0.0], dtype=np.float64)
+    return {
+        "val_loss": float(loss_sum.item() / token_count.item()),
+        "val_bpb": float((loss_sum.item() / np.log(2.0)) / byte_sum.item()),
+        "total_docs": total_docs,
+        "adapted_docs": adapted_docs,
+        "skipped_docs": skipped_docs,
+        "probe_positive_docs": probe_positive_docs,
+        "mean_probe_gain": float(gain_np.mean()),
+        "probe_gains": [float(v) for v in probe_gains],
+        "gain_stats": {
+            "min": float(gain_np.min()),
+            "max": float(gain_np.max()),
+            "mean": float(gain_np.mean()),
+            "median": float(np.median(gain_np)),
+            "p25": float(np.quantile(gain_np, 0.25)),
+            "p75": float(np.quantile(gain_np, 0.75)),
+        },
+    }
+
+
 def main() -> None:
     data_path = Path(os.environ.get("DATA_PATH", "./data/datasets/fineweb10B_sp1024"))
-    shard_name = os.environ.get("REAL_DOC_FIXTURE_SHARD", "fineweb_val_000000.bin")
-    shard_path = data_path / shard_name
-    min_doc_tokens = int(os.environ.get("FIXTURE_MIN_DOC_TOKENS", "384"))
-    max_doc_tokens = int(os.environ.get("FIXTURE_MAX_DOC_TOKENS", "1536"))
-    doc_count = int(os.environ.get("FIXTURE_DOC_COUNT", "6"))
+    shard_paths = sorted(data_path.glob("fineweb_val_*.bin"))
+    if not shard_paths:
+        raise FileNotFoundError(f"No validation shards found under {data_path}")
+
+    bucket_specs = [
+        ("short", 256, 512, int(os.environ.get("FIXTURE_SHORT_DOCS", "4"))),
+        ("medium", 513, 1024, int(os.environ.get("FIXTURE_MEDIUM_DOCS", "4"))),
+        ("long", 1025, 2048, int(os.environ.get("FIXTURE_LONG_DOCS", "4"))),
+    ]
     raw_threshold = os.environ.get("TTT_SURPRISE_THRESHOLD", "6.93")
     raw_warmup = os.environ.get("TTT_SURPRISE_WARMUP_CHUNKS", "1")
     benefit_probe_chunks = os.environ.get("TTT_BENEFIT_PROBE_CHUNKS", "1")
-    gain_values = [value.strip() for value in os.environ.get("BENEFIT_GAIN_SWEEP", "0.0,1e-4,5e-4,1e-3").split(",") if value.strip()]
 
-    fixture_tokens, fixture_docs, selected = load_real_doc_fixture(
-        shard_path,
-        min_doc_tokens=min_doc_tokens,
-        max_doc_tokens=max_doc_tokens,
-        doc_count=doc_count,
-    )
+    fixture_tokens, fixture_docs, selected_meta = select_real_docs(shard_paths, bucket_specs)
 
     args = tg.Hyperparameters()
     device = torch.device("cuda")
+    random.seed(args.seed)
+    np.random.seed(args.seed)
+    torch.manual_seed(args.seed)
+    torch.cuda.manual_seed_all(args.seed)
+    torch.backends.cuda.matmul.allow_tf32 = True
+    torch.backends.cudnn.allow_tf32 = True
+
     sp = spm.SentencePieceProcessor(model_file=args.tokenizer_path)
     base_bytes_lut, has_leading_space_lut, is_boundary_token_lut = tg.build_sentencepiece_luts(sp, args.vocab_size, device)
 
     print(
-        f"fixture shard:{shard_path} doc_count:{len(fixture_docs)} "
-        f"selected:{selected} total_tokens:{int(fixture_tokens.numel())}"
+        f"fixture shards:{len(shard_paths)} doc_count:{len(fixture_docs)} total_tokens:{int(fixture_tokens.numel())} "
+        f"selected:{selected_meta}"
     )
 
-    cases: list[tuple[str, str, dict[str, str]]] = [
-        (
-            "always_on_ttt",
-            "standard",
-            {
-                "TTT_SELECTIVE_ENABLE": "0",
-                "TTT_BENEFIT_GATE_ENABLE": "0",
-            },
-        ),
-        (
-            "raw_loss_selective_ttt",
-            "standard",
-            {
-                "TTT_SELECTIVE_ENABLE": "1",
-                "TTT_SURPRISE_THRESHOLD": raw_threshold,
-                "TTT_SURPRISE_WARMUP_CHUNKS": raw_warmup,
-                "TTT_BENEFIT_GATE_ENABLE": "0",
-            },
-        ),
-    ]
-    for gain in gain_values:
-        cases.append(
-            (
-                f"pilot_benefit_gain_{gain}",
-                "benefit",
-                {
-                    "TTT_SELECTIVE_ENABLE": "0",
-                    "TTT_BENEFIT_GATE_ENABLE": "1",
-                    "TTT_BENEFIT_PROBE_CHUNKS": benefit_probe_chunks,
-                    "TTT_BENEFIT_MIN_GAIN": gain,
-                },
-            )
-        )
+    always_on = run_standard_case(
+        args,
+        device,
+        {"TTT_SELECTIVE_ENABLE": "0"},
+        fixture_tokens,
+        fixture_docs,
+        base_bytes_lut,
+        has_leading_space_lut,
+        is_boundary_token_lut,
+    )
+    print(
+        "case:always_on_ttt val_loss:{val_loss:.4f} val_bpb:{val_bpb:.4f} "
+        "total_docs:{total_docs} adapted_docs:{adapted_docs} skipped_docs:{skipped_docs}".format(**always_on)
+    )
 
-    for name, mode, env_updates in cases:
-        result = run_case(
-            name,
-            mode,
-            env_updates,
-            fixture_tokens,
-            fixture_docs,
-            base_bytes_lut,
-            has_leading_space_lut,
-            is_boundary_token_lut,
+    raw_loss = run_standard_case(
+        args,
+        device,
+        {
+            "TTT_SELECTIVE_ENABLE": "1",
+            "TTT_SURPRISE_THRESHOLD": raw_threshold,
+            "TTT_SURPRISE_WARMUP_CHUNKS": raw_warmup,
+        },
+        fixture_tokens,
+        fixture_docs,
+        base_bytes_lut,
+        has_leading_space_lut,
+        is_boundary_token_lut,
+    )
+    print(
+        "case:raw_loss_selective_ttt val_loss:{val_loss:.4f} val_bpb:{val_bpb:.4f} "
+        "total_docs:{total_docs} adapted_docs:{adapted_docs} skipped_docs:{skipped_docs}".format(**raw_loss)
+    )
+
+    base_gain_case = run_benefit_case(
+        args,
+        device,
+        gain_threshold=0.0,
+        fixture_tokens=fixture_tokens,
+        fixture_docs=fixture_docs,
+        base_bytes_lut=base_bytes_lut,
+        has_leading_space_lut=has_leading_space_lut,
+        is_boundary_token_lut=is_boundary_token_lut,
+    )
+    gain_stats = base_gain_case["gain_stats"]
+    thresholds = []
+    for label in ("p25", "median", "p75"):
+        value = gain_stats[label]
+        thresholds.append((label, value))
+
+    print(
+        "gain_distribution min:{min:.6f} p25:{p25:.6f} median:{median:.6f} "
+        "p75:{p75:.6f} max:{max:.6f} mean:{mean:.6f} per_doc:{gains}".format(
+            min=gain_stats["min"],
+            p25=gain_stats["p25"],
+            median=gain_stats["median"],
+            p75=gain_stats["p75"],
+            max=gain_stats["max"],
+            mean=gain_stats["mean"],
+            gains=",".join(f"{g:.6f}" for g in base_gain_case["probe_gains"]),
+        )
+    )
+
+    for label, threshold in thresholds:
+        result = run_benefit_case(
+            args,
+            device,
+            gain_threshold=float(threshold),
+            fixture_tokens=fixture_tokens,
+            fixture_docs=fixture_docs,
+            base_bytes_lut=base_bytes_lut,
+            has_leading_space_lut=has_leading_space_lut,
+            is_boundary_token_lut=is_boundary_token_lut,
         )
         print(
-            "case:{case} mode:{mode} gain_threshold:{gain_threshold} "
+            "case:pilot_benefit_{label} gain_threshold:{threshold:.6f} "
             "val_loss:{val_loss:.4f} val_bpb:{val_bpb:.4f} "
             "total_docs:{total_docs} adapted_docs:{adapted_docs} skipped_docs:{skipped_docs} "
-            "probe_positive_docs:{probe_positive_docs} mean_probe_gain:{mean_probe_gain:.4f}".format(**result)
+            "probe_positive_docs:{probe_positive_docs} mean_probe_gain:{mean_probe_gain:.6f}".format(
+                label=label,
+                threshold=threshold,
+                **result,
+            )
         )
 
 
