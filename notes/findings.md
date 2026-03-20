@@ -279,6 +279,51 @@
     - do not let warmup loss alone force final adapt decisions until a stronger correlation appears on a broader fixture
   - the most promising current benefit thresholds are around the lower-middle part of the distribution, roughly `0.0017` to `0.0022`, because that is where the gate first becomes selective without collapsing into the harsh `p75` regime
 
+## Length-amortized benefit gating
+- Implementation:
+  - added three new env flags to the benefit-gated TTT path:
+    - `TTT_BENEFIT_MIN_REMAINING_CHUNKS`
+    - `TTT_BENEFIT_MAX_PROBE_DOCS`
+    - `TTT_BENEFIT_MAX_PROBE_FRACTION`
+  - default behavior remains unchanged when `TTT_BENEFIT_GATE_ENABLE=0`
+  - the earlier pilot-benefit path remains available by setting:
+    - `TTT_BENEFIT_MIN_REMAINING_CHUNKS=0`
+    - `TTT_BENEFIT_MAX_PROBE_DOCS=0`
+    - `TTT_BENEFIT_MAX_PROBE_FRACTION=0.0`
+  - when the new path is active, probing is limited to docs with enough remaining chunks, and optional doc-count / fraction budgets can further cap probe spend
+- Real-doc fixture sweep:
+  - control points:
+    - always-on TTT: `val_bpb=4.0047`
+    - raw-loss selective TTT: `val_bpb=4.0038`
+  - length-amortized results:
+    - remaining cutoff `2`, gain `0.0017`:
+      - `probed=8`, `adapted=5`, `skipped=7`
+      - `val_loss=6.9289`, `val_bpb=4.0051`
+    - remaining cutoff `2`, gain `0.0020`:
+      - `probed=8`, `adapted=4`, `skipped=8`
+      - `val_loss=6.9298`, `val_bpb=4.0056`
+    - remaining cutoff `2`, gain `0.0022`:
+      - `probed=8`, `adapted=5`, `skipped=7`
+      - `val_loss=6.9294`, `val_bpb=4.0054`
+    - remaining cutoff `3`, gain `0.0017`:
+      - `probed=5`, `adapted=3`, `skipped=9`
+      - `val_loss=6.9283`, `val_bpb=4.0048`
+    - remaining cutoff `3`, gain `0.0020`:
+      - `probed=5`, `adapted=4`, `skipped=8`
+      - `val_loss=6.9275`, `val_bpb=4.0043`
+    - remaining cutoff `3`, gain `0.0022`:
+      - `probed=5`, `adapted=2`, `skipped=10`
+      - `val_loss=6.9301`, `val_bpb=4.0058`
+- Takeaway:
+  - the gate becomes more selective in the expected direction:
+    - higher remaining-chunk cutoff reduces probed docs
+    - higher gain threshold reduces adapted docs
+  - the best local length-aware setting on this slice is `remaining_chunks >= 3` with `min_gain=0.0020`
+    - it probes only `5/12` docs
+    - it adapts `4/12` docs
+    - it improves over always-on and over the looser length-aware settings
+  - it still does not beat the raw-loss selective control on BPB, so the novelty remains promising but not yet dominant
+
 ## Execution Path Map
 - Entry point: `main()` orchestrates setup, training, validation, export, roundtrip eval, and final LoRA TTT eval.
 - Training loop:

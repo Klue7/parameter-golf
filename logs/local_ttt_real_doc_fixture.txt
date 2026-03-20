@@ -2,22 +2,28 @@ fixture shards:1 doc_count:12 total_tokens:9554 selected:[{'bucket': 'medium', '
 case:always_on_ttt val_loss:6.9281 val_bpb:4.0047 total_docs:12 adapted_docs:12 skipped_docs:0
 case:raw_loss_selective_ttt val_loss:6.9267 val_bpb:4.0038 total_docs:12 adapted_docs:0 skipped_docs:12
 warmup_distribution min:6.920223 median:6.932656 max:6.939462 mean:6.931870
-gain_distribution min:0.000767 p25:0.001706 median:0.002220 p75:0.003872 max:0.009502 mean:0.003297 correlation:-0.055042 per_doc:0.009502,0.005944,0.003236,0.005778,0.003193,0.001798,0.002009,0.000767,0.001667,0.001515,0.001719,0.002430
-doc_signal source:fineweb_val_000000.bin#0 bucket:medium len:523 warmup_loss:6.936297 probe_gain:0.009502 raw_adapt:True benefit_p25:1 benefit_median:1 benefit_p75:1
-doc_signal source:fineweb_val_000000.bin#1 bucket:long len:1259 warmup_loss:6.932007 probe_gain:0.005944 raw_adapt:True benefit_p25:1 benefit_median:1 benefit_p75:1
-doc_signal source:fineweb_val_000000.bin#2 bucket:short len:331 warmup_loss:6.931456 probe_gain:0.003236 raw_adapt:True benefit_p25:1 benefit_median:1 benefit_p75:0
-doc_signal source:fineweb_val_000000.bin#3 bucket:long len:1759 warmup_loss:6.920223 probe_gain:0.005778 raw_adapt:False benefit_p25:1 benefit_median:1 benefit_p75:1
-doc_signal source:fineweb_val_000000.bin#5 bucket:medium len:515 warmup_loss:6.934375 probe_gain:0.003193 raw_adapt:True benefit_p25:1 benefit_median:1 benefit_p75:0
-doc_signal source:fineweb_val_000000.bin#7 bucket:short len:408 warmup_loss:6.935416 probe_gain:0.001798 raw_adapt:True benefit_p25:1 benefit_median:0 benefit_p75:0
-doc_signal source:fineweb_val_000000.bin#8 bucket:long len:1570 warmup_loss:6.927423 probe_gain:0.002009 raw_adapt:False benefit_p25:1 benefit_median:0 benefit_p75:0
-doc_signal source:fineweb_val_000000.bin#10 bucket:short len:301 warmup_loss:6.927917 probe_gain:0.000767 raw_adapt:False benefit_p25:0 benefit_median:0 benefit_p75:0
-doc_signal source:fineweb_val_000000.bin#11 bucket:long len:1183 warmup_loss:6.939462 probe_gain:0.001667 raw_adapt:True benefit_p25:0 benefit_median:0 benefit_p75:0
-doc_signal source:fineweb_val_000000.bin#13 bucket:medium len:867 warmup_loss:6.933427 probe_gain:0.001515 raw_adapt:True benefit_p25:0 benefit_median:0 benefit_p75:0
-doc_signal source:fineweb_val_000000.bin#15 bucket:medium len:532 warmup_loss:6.933305 probe_gain:0.001719 raw_adapt:True benefit_p25:1 benefit_median:0 benefit_p75:0
-doc_signal source:fineweb_val_000000.bin#17 bucket:short len:306 warmup_loss:6.931133 probe_gain:0.002430 raw_adapt:True benefit_p25:1 benefit_median:1 benefit_p75:0
-case:pilot_benefit_p25 gain_threshold:0.001706 val_loss:6.9286 val_bpb:4.0050 total_docs:12 adapted_docs:9 skipped_docs:3 probe_positive_docs:12 mean_probe_gain:0.003299
-case:pilot_benefit_median gain_threshold:0.002220 val_loss:6.9310 val_bpb:4.0064 total_docs:12 adapted_docs:6 skipped_docs:6 probe_positive_docs:12 mean_probe_gain:0.003310
-case:pilot_benefit_p75 gain_threshold:0.003872 val_loss:6.9317 val_bpb:4.0067 total_docs:12 adapted_docs:4 skipped_docs:8 probe_positive_docs:10 mean_probe_gain:0.003237
-disagreement_p25 threshold:0.001706 count:4 docs:fineweb_val_000000.bin#3@1759,fineweb_val_000000.bin#8@1570,fineweb_val_000000.bin#11@1183,fineweb_val_000000.bin#13@867
-disagreement_median threshold:0.002220 count:5 docs:fineweb_val_000000.bin#3@1759,fineweb_val_000000.bin#7@408,fineweb_val_000000.bin#11@1183,fineweb_val_000000.bin#13@867,fineweb_val_000000.bin#15@532
-disagreement_p75 threshold:0.003872 count:8 docs:fineweb_val_000000.bin#2@331,fineweb_val_000000.bin#3@1759,fineweb_val_000000.bin#5@515,fineweb_val_000000.bin#7@408,fineweb_val_000000.bin#11@1183,fineweb_val_000000.bin#13@867,fineweb_val_000000.bin#15@532,fineweb_val_000000.bin#17@306
+gain_distribution min:0.000246 p25:0.001688 median:0.003262 p75:0.004086 max:0.010192 mean:0.003433 correlation:0.058908 per_doc:0.010192,0.003950,0.005159,0.004497,0.003390,0.001221,0.003477,0.001245,0.003134,0.000246,0.001836,0.002848
+doc_signal source:fineweb_val_000000.bin#0 bucket:medium len:523 chunks:2 remaining_chunks:1 warmup_loss:6.936297 probe_gain:0.010192 raw_adapt:True benefit_p25:1 benefit_median:1 benefit_p75:1
+doc_signal source:fineweb_val_000000.bin#1 bucket:long len:1259 chunks:2 remaining_chunks:1 warmup_loss:6.932007 probe_gain:0.003950 raw_adapt:True benefit_p25:1 benefit_median:1 benefit_p75:0
+doc_signal source:fineweb_val_000000.bin#2 bucket:short len:331 chunks:2 remaining_chunks:1 warmup_loss:6.931456 probe_gain:0.005159 raw_adapt:True benefit_p25:1 benefit_median:1 benefit_p75:1
+doc_signal source:fineweb_val_000000.bin#3 bucket:long len:1759 chunks:2 remaining_chunks:1 warmup_loss:6.920223 probe_gain:0.004497 raw_adapt:False benefit_p25:1 benefit_median:1 benefit_p75:1
+doc_signal source:fineweb_val_000000.bin#5 bucket:medium len:515 chunks:3 remaining_chunks:2 warmup_loss:6.934375 probe_gain:0.003390 raw_adapt:True benefit_p25:1 benefit_median:1 benefit_p75:0
+doc_signal source:fineweb_val_000000.bin#7 bucket:short len:408 chunks:3 remaining_chunks:2 warmup_loss:6.935416 probe_gain:0.001221 raw_adapt:True benefit_p25:0 benefit_median:0 benefit_p75:0
+doc_signal source:fineweb_val_000000.bin#8 bucket:long len:1570 chunks:3 remaining_chunks:2 warmup_loss:6.927423 probe_gain:0.003477 raw_adapt:False benefit_p25:1 benefit_median:1 benefit_p75:0
+doc_signal source:fineweb_val_000000.bin#10 bucket:short len:301 chunks:4 remaining_chunks:3 warmup_loss:6.927917 probe_gain:0.001245 raw_adapt:False benefit_p25:0 benefit_median:0 benefit_p75:0
+doc_signal source:fineweb_val_000000.bin#11 bucket:long len:1183 chunks:5 remaining_chunks:4 warmup_loss:6.939462 probe_gain:0.003134 raw_adapt:True benefit_p25:1 benefit_median:0 benefit_p75:0
+doc_signal source:fineweb_val_000000.bin#13 bucket:medium len:867 chunks:5 remaining_chunks:4 warmup_loss:6.933427 probe_gain:0.000246 raw_adapt:True benefit_p25:0 benefit_median:0 benefit_p75:0
+doc_signal source:fineweb_val_000000.bin#15 bucket:medium len:532 chunks:7 remaining_chunks:6 warmup_loss:6.933305 probe_gain:0.001836 raw_adapt:True benefit_p25:1 benefit_median:0 benefit_p75:0
+doc_signal source:fineweb_val_000000.bin#17 bucket:short len:306 chunks:7 remaining_chunks:6 warmup_loss:6.931133 probe_gain:0.002848 raw_adapt:True benefit_p25:1 benefit_median:0 benefit_p75:0
+case:pilot_benefit_p25 gain_threshold:0.001688 val_loss:6.9287 val_bpb:4.0050 total_docs:12 adapted_docs:10 skipped_docs:2 probe_positive_docs:11 mean_probe_gain:0.002740
+case:pilot_benefit_median gain_threshold:0.003262 val_loss:6.9316 val_bpb:4.0067 total_docs:12 adapted_docs:5 skipped_docs:7 probe_positive_docs:12 mean_probe_gain:0.003648
+case:pilot_benefit_p75 gain_threshold:0.004086 val_loss:6.9318 val_bpb:4.0068 total_docs:12 adapted_docs:2 skipped_docs:10 probe_positive_docs:12 mean_probe_gain:0.003075
+disagreement_p25 threshold:0.001688 count:4 docs:fineweb_val_000000.bin#3@1759,fineweb_val_000000.bin#7@408,fineweb_val_000000.bin#8@1570,fineweb_val_000000.bin#13@867
+disagreement_median threshold:0.003262 count:7 docs:fineweb_val_000000.bin#3@1759,fineweb_val_000000.bin#7@408,fineweb_val_000000.bin#8@1570,fineweb_val_000000.bin#11@1183,fineweb_val_000000.bin#13@867,fineweb_val_000000.bin#15@532,fineweb_val_000000.bin#17@306
+disagreement_p75 threshold:0.004086 count:8 docs:fineweb_val_000000.bin#1@1259,fineweb_val_000000.bin#3@1759,fineweb_val_000000.bin#5@515,fineweb_val_000000.bin#7@408,fineweb_val_000000.bin#11@1183,fineweb_val_000000.bin#13@867,fineweb_val_000000.bin#15@532,fineweb_val_000000.bin#17@306
+case:length_amortized remaining_cutoff:2 gain_threshold:0.0017 val_loss:6.9289 val_bpb:4.0051 total_docs:12 probed_docs:8 adapted_docs:5 skipped_docs:7 probe_positive_docs:8 mean_probe_gain:0.002421
+case:length_amortized remaining_cutoff:2 gain_threshold:0.0020 val_loss:6.9298 val_bpb:4.0056 total_docs:12 probed_docs:8 adapted_docs:4 skipped_docs:8 probe_positive_docs:7 mean_probe_gain:0.002206
+case:length_amortized remaining_cutoff:2 gain_threshold:0.0022 val_loss:6.9294 val_bpb:4.0054 total_docs:12 probed_docs:8 adapted_docs:5 skipped_docs:7 probe_positive_docs:8 mean_probe_gain:0.002320
+case:length_amortized remaining_cutoff:3 gain_threshold:0.0017 val_loss:6.9283 val_bpb:4.0048 total_docs:12 probed_docs:5 adapted_docs:3 skipped_docs:9 probe_positive_docs:5 mean_probe_gain:0.001984
+case:length_amortized remaining_cutoff:3 gain_threshold:0.0020 val_loss:6.9275 val_bpb:4.0043 total_docs:12 probed_docs:5 adapted_docs:4 skipped_docs:8 probe_positive_docs:5 mean_probe_gain:0.002600
+case:length_amortized remaining_cutoff:3 gain_threshold:0.0022 val_loss:6.9301 val_bpb:4.0058 total_docs:12 probed_docs:5 adapted_docs:2 skipped_docs:10 probe_positive_docs:5 mean_probe_gain:0.001984

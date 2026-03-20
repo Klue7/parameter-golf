@@ -184,6 +184,9 @@ def run_benefit_case(
     device: torch.device,
     model_state: dict[str, torch.Tensor],
     gain_threshold: float,
+    min_remaining_chunks: int,
+    max_probe_docs: int,
+    max_probe_fraction: float,
     fixture_tokens: torch.Tensor,
     fixture_docs: list[tuple[int, int]],
     base_bytes_lut: torch.Tensor,
@@ -209,34 +212,63 @@ def run_benefit_case(
     total_docs = len(fixture_docs)
     adapted_docs = 0
     skipped_docs = 0
+    probed_docs = 0
     probe_positive_docs = 0
     probe_gains: list[float] = []
 
+    doc_plans = []
     for doc_start, doc_len in fixture_docs:
+        pred_len = doc_len - 1
+        num_chunks = (pred_len + chunk_size - 1) // chunk_size
+        probe_train_chunks = min(probe_chunks, max(num_chunks - 1, 0))
+        remaining_chunks = max(num_chunks - probe_train_chunks, 0)
+        doc_plans.append(
+            {
+                "doc_start": doc_start,
+                "doc_len": doc_len,
+                "pred_len": pred_len,
+                "num_chunks": num_chunks,
+                "probe_train_chunks": probe_train_chunks,
+                "remaining_chunks": remaining_chunks,
+            }
+        )
+    probe_candidates = tg._select_benefit_probe_candidates(
+        doc_plans,
+        min_remaining_chunks=min_remaining_chunks,
+        max_probe_docs=max_probe_docs,
+        max_probe_fraction=max_probe_fraction,
+    )
+
+    def _accumulate_doc_without_probe(doc_start: int, pred_len: int, num_chunks: int) -> None:
+        for ci in range(num_chunks):
+            x, y, co, cl = tg._load_ttt_doc_chunk(
+                fixture_tokens, doc_start, pred_len, num_chunks, ci, chunk_size, eval_seq_len, device
+            )
+            with torch.no_grad(), torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+                ptl = model(x, y, lora=lora)
+            tg._accumulate_bpb(
+                ptl, x, y, 0, co, cl,
+                base_bytes_lut, has_leading_space_lut, is_boundary_token_lut,
+                loss_sum, byte_sum, token_count,
+            )
+
+    for doc_i, plan in enumerate(doc_plans):
         lora.reset()
         tg._reset_ttt_optimizer(opt)
 
-        pred_len = doc_len - 1
-        num_chunks = (pred_len + chunk_size - 1) // chunk_size
+        doc_start = plan["doc_start"]
+        pred_len = plan["pred_len"]
+        num_chunks = plan["num_chunks"]
         if num_chunks <= 0:
             skipped_docs += 1
             continue
 
-        probe_train_chunks = min(probe_chunks, max(num_chunks - 1, 0))
-        if probe_train_chunks <= 0:
+        probe_train_chunks = plan["probe_train_chunks"]
+        if doc_i not in probe_candidates:
             skipped_docs += 1
-            for ci in range(num_chunks):
-                x, y, co, cl = tg._load_ttt_doc_chunk(
-                    fixture_tokens, doc_start, pred_len, num_chunks, ci, chunk_size, eval_seq_len, device
-                )
-                with torch.no_grad(), torch.autocast(device_type="cuda", dtype=torch.bfloat16):
-                    ptl = model(x, y, lora=lora)
-                tg._accumulate_bpb(
-                    ptl, x, y, 0, co, cl,
-                    base_bytes_lut, has_leading_space_lut, is_boundary_token_lut,
-                    loss_sum, byte_sum, token_count,
-                )
+            _accumulate_doc_without_probe(doc_start, pred_len, num_chunks)
             continue
+        probed_docs += 1
 
         probe_next_ci = probe_train_chunks
         x_next, y_next, next_co, next_cl = tg._load_ttt_doc_chunk(
@@ -338,6 +370,7 @@ def run_benefit_case(
         "total_docs": total_docs,
         "adapted_docs": adapted_docs,
         "skipped_docs": skipped_docs,
+        "probed_docs": probed_docs,
         "probe_positive_docs": probe_positive_docs,
         "mean_probe_gain": float(gain_np.mean()),
         "probe_gains": [float(v) for v in probe_gains],
@@ -423,6 +456,8 @@ def collect_doc_signals(
         record.update(
             {
                 "doc_source": f"{meta['shard']}#{meta['doc_idx']}",
+                "num_chunks": int(num_chunks),
+                "remaining_chunks": int(max(num_chunks - probe_train_chunks, 0)),
                 "warmup_loss": float(warmup_loss),
                 "probe_gain": float(probe_gain),
                 "raw_adapt": bool(warmup_loss >= args.ttt_surprise_threshold),
@@ -446,7 +481,14 @@ def main() -> None:
     ]
     raw_threshold = os.environ.get("TTT_SURPRISE_THRESHOLD", "6.93")
     raw_warmup = os.environ.get("TTT_SURPRISE_WARMUP_CHUNKS", "1")
-    benefit_probe_chunks = os.environ.get("TTT_BENEFIT_PROBE_CHUNKS", "1")
+    gain_sweep = [
+        float(v) for v in os.environ.get("BENEFIT_GAIN_SWEEP", "0.0017,0.0020,0.0022").split(",") if v
+    ]
+    remaining_sweep = [
+        int(v) for v in os.environ.get("BENEFIT_MIN_REMAINING_SWEEP", "2,3").split(",") if v
+    ]
+    max_probe_docs = int(os.environ.get("TTT_BENEFIT_MAX_PROBE_DOCS", "0"))
+    max_probe_fraction = float(os.environ.get("TTT_BENEFIT_MAX_PROBE_FRACTION", "0.0"))
 
     fixture_tokens, fixture_docs, selected_meta = select_real_docs(shard_paths, bucket_specs)
 
@@ -504,17 +546,6 @@ def main() -> None:
         "total_docs:{total_docs} adapted_docs:{adapted_docs} skipped_docs:{skipped_docs}".format(**raw_loss)
     )
 
-    base_gain_case = run_benefit_case(
-        args,
-        device,
-        base_model_state,
-        gain_threshold=0.0,
-        fixture_tokens=fixture_tokens,
-        fixture_docs=fixture_docs,
-        base_bytes_lut=base_bytes_lut,
-        has_leading_space_lut=has_leading_space_lut,
-        is_boundary_token_lut=is_boundary_token_lut,
-    )
     doc_signals = collect_doc_signals(
         args,
         device,
@@ -567,8 +598,9 @@ def main() -> None:
             f"benefit_{label}:{int(record[f'benefit_adapt_{label}'])}" for label in decision_labels
         )
         print(
-            "doc_signal source:{doc_source} bucket:{bucket} len:{doc_len} "
-            "warmup_loss:{warmup_loss:.6f} probe_gain:{probe_gain:.6f} raw_adapt:{raw_adapt} {decision_bits}".format(
+            "doc_signal source:{doc_source} bucket:{bucket} len:{doc_len} chunks:{num_chunks} "
+            "remaining_chunks:{remaining_chunks} warmup_loss:{warmup_loss:.6f} "
+            "probe_gain:{probe_gain:.6f} raw_adapt:{raw_adapt} {decision_bits}".format(
                 decision_bits=decision_bits,
                 **record,
             )
@@ -580,6 +612,9 @@ def main() -> None:
             device,
             base_model_state,
             gain_threshold=float(threshold),
+            min_remaining_chunks=0,
+            max_probe_docs=0,
+            max_probe_fraction=0.0,
             fixture_tokens=fixture_tokens,
             fixture_docs=fixture_docs,
             base_bytes_lut=base_bytes_lut,
@@ -611,6 +646,33 @@ def main() -> None:
                 docs=",".join(disagreements) if disagreements else "none",
             )
         )
+
+    for remaining_cutoff in remaining_sweep:
+        for gain_threshold in gain_sweep:
+            result = run_benefit_case(
+                args,
+                device,
+                base_model_state,
+                gain_threshold=float(gain_threshold),
+                min_remaining_chunks=remaining_cutoff,
+                max_probe_docs=max_probe_docs,
+                max_probe_fraction=max_probe_fraction,
+                fixture_tokens=fixture_tokens,
+                fixture_docs=fixture_docs,
+                base_bytes_lut=base_bytes_lut,
+                has_leading_space_lut=has_leading_space_lut,
+                is_boundary_token_lut=is_boundary_token_lut,
+            )
+            print(
+                "case:length_amortized remaining_cutoff:{remaining_cutoff} gain_threshold:{gain_threshold:.4f} "
+                "val_loss:{val_loss:.4f} val_bpb:{val_bpb:.4f} "
+                "total_docs:{total_docs} probed_docs:{probed_docs} adapted_docs:{adapted_docs} skipped_docs:{skipped_docs} "
+                "probe_positive_docs:{probe_positive_docs} mean_probe_gain:{mean_probe_gain:.6f}".format(
+                    remaining_cutoff=remaining_cutoff,
+                    gain_threshold=gain_threshold,
+                    **result,
+                )
+            )
 
 
 if __name__ == "__main__":

@@ -433,3 +433,54 @@
   - pilot-benefit `p75` threshold `0.003872`:
     - `val_loss=6.9317`, `val_bpb=4.0067`
     - `total_docs=12`, `adapted_docs=4`, `skipped_docs=8`
+- Length-amortized benefit-gate sweep command:
+  ```bash
+  . .venv/bin/activate && \
+  PYTHONPATH=. \
+  DATA_PATH=./data/datasets/fineweb10B_sp1024 \
+  TOKENIZER_PATH=./data/tokenizers/fineweb_1024_bpe.model \
+  VOCAB_SIZE=1024 \
+  TRAIN_SEQ_LEN=256 \
+  VAL_BATCH_SIZE=1024 \
+  NUM_LAYERS=2 \
+  MODEL_DIM=64 \
+  NUM_HEADS=2 \
+  NUM_KV_HEADS=1 \
+  MLP_MULT=2 \
+  TTT_LORA_RANK=4 \
+  TTT_CHUNK_SIZE=256 \
+  TTT_EVAL_SEQ_LEN=256 \
+  TTT_SURPRISE_THRESHOLD=6.93 \
+  TTT_SURPRISE_WARMUP_CHUNKS=1 \
+  TTT_BENEFIT_PROBE_CHUNKS=1 \
+  BENEFIT_GAIN_SWEEP=0.0017,0.0020,0.0022 \
+  BENEFIT_MIN_REMAINING_SWEEP=2,3 \
+  python -u scripts/local_ttt_real_doc_fixture.py | tee logs/local_ttt_real_doc_fixture.txt
+  ```
+- Length-amortized benefit-gate sweep observed result:
+  - controls:
+    - always-on TTT:
+      - `val_loss=6.9281`, `val_bpb=4.0047`
+      - `adapted_docs=12`, `skipped_docs=0`
+    - raw-loss selective TTT:
+      - `val_loss=6.9267`, `val_bpb=4.0038`
+      - `adapted_docs=0`, `skipped_docs=12`
+  - length-aware cases:
+    - remaining cutoff `2`, gain `0.0017`:
+      - `probed_docs=8`, `adapted_docs=5`, `skipped_docs=7`
+      - `val_loss=6.9289`, `val_bpb=4.0051`
+    - remaining cutoff `2`, gain `0.0020`:
+      - `probed_docs=8`, `adapted_docs=4`, `skipped_docs=8`
+      - `val_loss=6.9298`, `val_bpb=4.0056`
+    - remaining cutoff `2`, gain `0.0022`:
+      - `probed_docs=8`, `adapted_docs=5`, `skipped_docs=7`
+      - `val_loss=6.9294`, `val_bpb=4.0054`
+    - remaining cutoff `3`, gain `0.0017`:
+      - `probed_docs=5`, `adapted_docs=3`, `skipped_docs=9`
+      - `val_loss=6.9283`, `val_bpb=4.0048`
+    - remaining cutoff `3`, gain `0.0020`:
+      - `probed_docs=5`, `adapted_docs=4`, `skipped_docs=8`
+      - `val_loss=6.9275`, `val_bpb=4.0043`
+    - remaining cutoff `3`, gain `0.0022`:
+      - `probed_docs=5`, `adapted_docs=2`, `skipped_docs=10`
+      - `val_loss=6.9301`, `val_bpb=4.0058`

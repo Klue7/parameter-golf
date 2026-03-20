@@ -102,6 +102,9 @@ class Hyperparameters:
     ttt_benefit_gate_enable = bool(int(os.environ.get("TTT_BENEFIT_GATE_ENABLE", "0")))
     ttt_benefit_probe_chunks = int(os.environ.get("TTT_BENEFIT_PROBE_CHUNKS", 1))
     ttt_benefit_min_gain = float(os.environ.get("TTT_BENEFIT_MIN_GAIN", 0.0))
+    ttt_benefit_min_remaining_chunks = int(os.environ.get("TTT_BENEFIT_MIN_REMAINING_CHUNKS", 2))
+    ttt_benefit_max_probe_docs = int(os.environ.get("TTT_BENEFIT_MAX_PROBE_DOCS", 0))
+    ttt_benefit_max_probe_fraction = float(os.environ.get("TTT_BENEFIT_MAX_PROBE_FRACTION", 0.0))
 
 # -----------------------------
 # MUON OPTIMIZER 
@@ -980,6 +983,40 @@ def _load_ttt_doc_chunk(
     toks = chunk.to(dtype=torch.int64, device=device)
     return toks[:-1].unsqueeze(0), toks[1:].unsqueeze(0), co, cl
 
+
+def _select_benefit_probe_candidates(
+    doc_plans: list[dict[str, int]],
+    min_remaining_chunks: int,
+    max_probe_docs: int,
+    max_probe_fraction: float,
+) -> set[int]:
+    eligible = [
+        i for i, plan in enumerate(doc_plans)
+        if plan["probe_train_chunks"] > 0 and plan["remaining_chunks"] >= min_remaining_chunks
+    ]
+    if not eligible:
+        return set()
+
+    probe_limit = len(eligible)
+    if max_probe_docs > 0:
+        probe_limit = min(probe_limit, max_probe_docs)
+    if max_probe_fraction > 0.0:
+        frac_limit = max(1, math.ceil(len(doc_plans) * max_probe_fraction))
+        probe_limit = min(probe_limit, frac_limit)
+    if probe_limit >= len(eligible):
+        return set(eligible)
+
+    eligible.sort(
+        key=lambda i: (
+            doc_plans[i]["remaining_chunks"],
+            doc_plans[i]["num_chunks"],
+            doc_plans[i]["doc_len"],
+        ),
+        reverse=True,
+    )
+    return set(eligible[:probe_limit])
+
+
 def _eval_val_ttt_lora_benefit_gate(
     args: Hyperparameters,
     base_model: GPT,
@@ -997,10 +1034,14 @@ def _eval_val_ttt_lora_benefit_gate(
     lora_rank = args.ttt_lora_rank
     probe_chunks = max(args.ttt_benefit_probe_chunks, 1)
     min_gain = args.ttt_benefit_min_gain
+    min_remaining_chunks = max(args.ttt_benefit_min_remaining_chunks, 0)
+    max_probe_docs = max(args.ttt_benefit_max_probe_docs, 0)
+    max_probe_fraction = max(args.ttt_benefit_max_probe_fraction, 0.0)
 
     total_docs = len(rank_docs)
     adapted_docs = 0
     skipped_docs = 0
+    probed_docs = 0
     probe_positive_docs = 0
     probe_gain_sum = 0.0
     probe_gain_count = 0
@@ -1012,30 +1053,58 @@ def _eval_val_ttt_lora_benefit_gate(
     byte_sum = torch.zeros((), device=device, dtype=torch.float64)
     token_count = torch.zeros((), device=device, dtype=torch.float64)
 
+    doc_plans = []
     for doc_start, doc_len in rank_docs:
+        pred_len = doc_len - 1
+        num_chunks = (pred_len + chunk_size - 1) // chunk_size
+        probe_train_chunks = min(probe_chunks, max(num_chunks - 1, 0))
+        remaining_chunks = max(num_chunks - probe_train_chunks, 0)
+        doc_plans.append(
+            {
+                "doc_start": doc_start,
+                "doc_len": doc_len,
+                "pred_len": pred_len,
+                "num_chunks": num_chunks,
+                "probe_train_chunks": probe_train_chunks,
+                "remaining_chunks": remaining_chunks,
+            }
+        )
+    probe_candidates = _select_benefit_probe_candidates(
+        doc_plans,
+        min_remaining_chunks=min_remaining_chunks,
+        max_probe_docs=max_probe_docs,
+        max_probe_fraction=max_probe_fraction,
+    )
+
+    def _accumulate_doc_without_probe(doc_start: int, pred_len: int, num_chunks: int) -> None:
+        for ci in range(num_chunks):
+            x, y, co, cl = _load_ttt_doc_chunk(
+                all_tokens, doc_start, pred_len, num_chunks, ci, chunk_size, eval_seq_len, device
+            )
+            with torch.no_grad(), torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+                ptl = base_model(x, y, lora=lora)
+            _accumulate_bpb(
+                ptl, x, y, 0, co, cl,
+                base_bytes_lut, has_leading_space_lut, is_boundary_token_lut,
+                loss_sum, byte_sum, token_count,
+            )
+
+    for doc_i, plan in enumerate(doc_plans):
         lora.reset()
         _reset_ttt_optimizer(opt)
 
-        pred_len = doc_len - 1
-        num_chunks = (pred_len + chunk_size - 1) // chunk_size
+        doc_start = plan["doc_start"]
+        pred_len = plan["pred_len"]
+        num_chunks = plan["num_chunks"]
         if num_chunks <= 0:
             continue
 
-        probe_train_chunks = min(probe_chunks, max(num_chunks - 1, 0))
-        if probe_train_chunks <= 0:
+        probe_train_chunks = plan["probe_train_chunks"]
+        if doc_i not in probe_candidates:
             skipped_docs += 1
-            for ci in range(num_chunks):
-                x, y, co, cl = _load_ttt_doc_chunk(
-                    all_tokens, doc_start, pred_len, num_chunks, ci, chunk_size, eval_seq_len, device
-                )
-                with torch.no_grad(), torch.autocast(device_type="cuda", dtype=torch.bfloat16):
-                    ptl = base_model(x, y, lora=lora)
-                _accumulate_bpb(
-                    ptl, x, y, 0, co, cl,
-                    base_bytes_lut, has_leading_space_lut, is_boundary_token_lut,
-                    loss_sum, byte_sum, token_count,
-                )
+            _accumulate_doc_without_probe(doc_start, pred_len, num_chunks)
             continue
+        probed_docs += 1
 
         probe_next_ci = probe_train_chunks
         x_next, y_next, next_co, next_cl = _load_ttt_doc_chunk(
@@ -1073,10 +1142,11 @@ def _eval_val_ttt_lora_benefit_gate(
         probe_gain = baseline_next_loss - probed_next_loss
         probe_gain_sum += probe_gain
         probe_gain_count += 1
+        if probe_gain > 0.0:
+            probe_positive_docs += 1
 
         if probe_gain >= min_gain:
             adapted_docs += 1
-            probe_positive_docs += 1
             with torch.no_grad():
                 _accumulate_bpb(
                     probed_next_ptl, x_next, y_next, 0, next_co, next_cl,
@@ -1135,14 +1205,14 @@ def _eval_val_ttt_lora_benefit_gate(
         dist.all_reduce(byte_sum, op=dist.ReduceOp.SUM)
         dist.all_reduce(token_count, op=dist.ReduceOp.SUM)
         count_stats = torch.tensor(
-            [total_docs, adapted_docs, skipped_docs, probe_positive_docs, probe_gain_count],
+            [total_docs, adapted_docs, skipped_docs, probed_docs, probe_positive_docs, probe_gain_count],
             device=device,
             dtype=torch.int64,
         )
         gain_stats = torch.tensor([probe_gain_sum], device=device, dtype=torch.float64)
         dist.all_reduce(count_stats, op=dist.ReduceOp.SUM)
         dist.all_reduce(gain_stats, op=dist.ReduceOp.SUM)
-        total_docs, adapted_docs, skipped_docs, probe_positive_docs, probe_gain_count = (
+        total_docs, adapted_docs, skipped_docs, probed_docs, probe_positive_docs, probe_gain_count = (
             int(v) for v in count_stats.tolist()
         )
         probe_gain_sum = float(gain_stats.item())
@@ -1151,6 +1221,7 @@ def _eval_val_ttt_lora_benefit_gate(
         mean_probe_gain = probe_gain_sum / probe_gain_count if probe_gain_count > 0 else 0.0
         print(
             f"ttt_benefit_gate_docs total:{total_docs} adapted:{adapted_docs} skipped:{skipped_docs} "
+            f"probed:{probed_docs} "
             f"probe_positive:{probe_positive_docs} mean_probe_gain:{mean_probe_gain:.4f}"
         )
 
