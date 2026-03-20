@@ -39,6 +39,24 @@
   - GPU visible: `NVIDIA GeForce RTX 5050 Laptop GPU`
   - Missing before setup: `pip`, `torch`, `numpy`, `sentencepiece`, `datasets`, `huggingface_hub`, `tqdm`
 
+## Portable Delta Matrix
+| feature | already present in root? | exact files/functions to touch | local smoke feasibility | expected value | risk |
+|---|---|---|---|---|---|
+| Sliding-window / strided evaluation | no | `train_gpt.py`: `Hyperparameters`, `GPT.forward_logits`, new `eval_val_sliding(...)`, validation call sites in `main()` | high | high | low |
+| FP16 tied embedding export | no | `train_gpt.py`: `keep_float_tensor(...)`, quantization/export path | medium | medium-high | medium |
+| Longer warmdown / LR tuning | partial | env-only in `train_gpt.py`; no code port needed | high | medium | medium |
+| 10 layers base config | partial | env-only in `train_gpt.py`; no code port needed | high | medium | medium-high |
+| Muon decoupled weight decay | no | optimizer step section in `main()` | medium | medium-high | medium |
+| Overtone spectral embed init | no | `GPT._init_weights()` and init helpers | low-medium | medium | medium-high |
+| LoRA TTT doc-local adaptation | yes | already in root `eval_val_ttt_lora(...)` | high | already landed | low |
+
+## Toprecord Port Note
+- First high-confidence public port chosen: sliding-window evaluation.
+- Reason:
+  - absent from the root script
+  - public record shows strong value from evaluation structure alone
+  - smoke-testable locally behind env flags without touching training, tokenizer, or quantization behavior by default
+
 ## Execution Path Map
 - Entry point: `main()` orchestrates setup, training, validation, export, roundtrip eval, and final LoRA TTT eval.
 - Training loop:
