@@ -177,3 +177,15 @@
   - `quantize_state_dict_int8(...)` and `dequantize_state_dict_int8(...)`
   - `GPT.forward(...)` core model behavior
   - local-only flags beyond the local-lab branch
+
+## 2026-03-20 Selective TTT v1
+- Added a minimal selective-TTT gate in `eval_val_ttt_lora(...)`.
+- New flags:
+  - `TTT_SELECTIVE_ENABLE`
+  - `TTT_SURPRISE_THRESHOLD`
+  - `TTT_SURPRISE_WARMUP_CHUNKS`
+- When enabled:
+  - each document collects a cheap average loss over the first warmup chunk(s)
+  - only documents at or above the threshold continue into LoRA adaptation
+  - document reset boundaries stay unchanged
+- Default behavior remains unchanged when the flag is off.

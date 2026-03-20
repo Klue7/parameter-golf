@@ -96,6 +96,9 @@ class Hyperparameters:
     ttt_chunk_size = int(os.environ.get("TTT_CHUNK_SIZE", 256))
     ttt_eval_seq_len = int(os.environ.get("TTT_EVAL_SEQ_LEN", 1024))
     ttt_batch_size = int(os.environ.get("TTT_BATCH_SIZE", 64))
+    ttt_selective_enable = bool(int(os.environ.get("TTT_SELECTIVE_ENABLE", "0")))
+    ttt_surprise_threshold = float(os.environ.get("TTT_SURPRISE_THRESHOLD", 0.0))
+    ttt_surprise_warmup_chunks = int(os.environ.get("TTT_SURPRISE_WARMUP_CHUNKS", 1))
 
 # -----------------------------
 # MUON OPTIMIZER 
@@ -973,6 +976,9 @@ def eval_val_ttt_lora(
     # Load validation tokens and find document boundaries
     files = sorted(glob.glob(args.val_files))
     all_tokens = torch.cat([load_data_shard(Path(f)) for f in files])
+    if args.local_smoke_mode and args.local_val_max_seqs > 0:
+        max_tokens = args.local_val_max_seqs * args.train_seq_len + 1
+        all_tokens = all_tokens[: min(all_tokens.numel(), max_tokens)]
     docs = _find_docs(all_tokens)
 
     # Each rank takes a contiguous slice of documents
@@ -981,6 +987,12 @@ def eval_val_ttt_lora(
     eval_seq_len = args.ttt_eval_seq_len
     batch_size = args.ttt_batch_size
     lora_rank = args.ttt_lora_rank
+    selective_enabled = args.ttt_selective_enable
+    warmup_chunks = max(args.ttt_surprise_warmup_chunks, 1)
+    surprise_threshold = args.ttt_surprise_threshold
+    total_docs = len(rank_docs)
+    adapted_docs = 0
+    skipped_docs = 0
 
     rank_docs.sort(key=lambda d: (d[1] - 2) // chunk_size)
 
@@ -1009,6 +1021,11 @@ def eval_val_ttt_lora(
 
         pred_lens = [doc_len - 1 for _, doc_len in batch]
         num_chunks = [(pl + chunk_size - 1) // chunk_size for pl in pred_lens]
+        warmup_targets = [min(warmup_chunks, nc) for nc in num_chunks]
+        warmup_loss_sums = [0.0] * bsz
+        warmup_chunk_counts = [0] * bsz
+        doc_gate_decided = [not selective_enabled] * bsz
+        doc_should_adapt = [True] * bsz if not selective_enabled else [False] * bsz
         max_nc = max(num_chunks)
 
         for ci in range(max_nc):
@@ -1016,7 +1033,14 @@ def eval_val_ttt_lora(
             context_size, chunk_offset = chunk_stats[1], chunk_stats[2]
 
             active = [ci < nc for nc in num_chunks]
-            needs_train = any(ci < nc - 1 for nc in num_chunks)
+            if selective_enabled:
+                train_mask_values = [
+                    float(doc_should_adapt[b] and ci >= warmup_targets[b] and ci < num_chunks[b] - 1)
+                    for b in range(bsz)
+                ]
+            else:
+                train_mask_values = [float(ci < num_chunks[b] - 1) for b in range(bsz)]
+            needs_train = any(v > 0.0 for v in train_mask_values)
 
             x = torch.zeros(bsz, context_size, dtype=torch.int64, device=device)
             y = torch.zeros(bsz, context_size, dtype=torch.int64, device=device)
@@ -1050,10 +1074,18 @@ def eval_val_ttt_lora(
                     _accumulate_bpb(
                         ptl, x, y, b, co, cl, base_bytes_lut, has_leading_space_lut,
                         is_boundary_token_lut, loss_sum, byte_sum, token_count)
+                    if selective_enabled and not doc_gate_decided[b]:
+                        warmup_loss_sums[b] += float(ptl[b, co:co + cl].mean().item())
+                        warmup_chunk_counts[b] += 1
+                        if warmup_chunk_counts[b] >= warmup_targets[b]:
+                            doc_should_adapt[b] = (warmup_loss_sums[b] / warmup_chunk_counts[b]) >= surprise_threshold
+                            doc_gate_decided[b] = True
+                            adapted_docs += int(doc_should_adapt[b])
+                            skipped_docs += int(not doc_should_adapt[b])
 
             # Train: one Adam step on the LoRA params using this chunk's loss
             if needs_train:
-                mask = torch.tensor([float(ci < num_chunks[b] - 1) for b in range(bsz)], device=device)
+                mask = torch.tensor(train_mask_values, device=device)
                 per_doc = ptl[:, chunk_offset:chunk_offset + chunk_size].mean(dim=-1)
                 cur_opt.zero_grad()
                 (per_doc * mask).sum().backward()
@@ -1063,6 +1095,13 @@ def eval_val_ttt_lora(
         dist.all_reduce(loss_sum, op=dist.ReduceOp.SUM)
         dist.all_reduce(byte_sum, op=dist.ReduceOp.SUM)
         dist.all_reduce(token_count, op=dist.ReduceOp.SUM)
+        if selective_enabled:
+            counts = torch.tensor([total_docs, adapted_docs, skipped_docs], device=device, dtype=torch.int64)
+            dist.all_reduce(counts, op=dist.ReduceOp.SUM)
+            total_docs, adapted_docs, skipped_docs = (int(v) for v in counts.tolist())
+
+    if selective_enabled and rank == 0:
+        print(f"ttt_selective_docs total:{total_docs} adapted:{adapted_docs} skipped:{skipped_docs}")
 
     val_loss = float(loss_sum.item() / token_count.item())
     val_bpb = float((loss_sum.item() / math.log(2.0)) / byte_sum.item())
