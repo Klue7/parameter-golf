@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(git rev-parse --show-toplevel)"
+CURRENT_BRANCH="$(git -C "$ROOT" rev-parse --abbrev-ref HEAD)"
+TARGET_BRANCH="codex/toprecord-port"
+WORKDIR="$ROOT"
+
+if [[ "$CURRENT_BRANCH" != "$TARGET_BRANCH" ]]; then
+  WORKTREE_BASE="${WORKTREE_BASE:-$ROOT/.worktrees}"
+  WORKDIR="${WORKTREE_DIR:-$WORKTREE_BASE/toprecord-port}"
+  mkdir -p "$WORKTREE_BASE"
+  if [[ ! -e "$WORKDIR/.git" ]]; then
+    git -C "$ROOT" worktree add "$WORKDIR" "$TARGET_BRANCH"
+  fi
+fi
+
+cd "$WORKDIR"
+if [[ -f .venv/bin/activate && "${SKIP_VENV:-0}" != "1" ]]; then
+  # shellcheck disable=SC1091
+  . .venv/bin/activate
+fi
+
+mkdir -p logs
+
+export PYTHONUNBUFFERED=1
+export RUN_ID="${RUN_ID:-cloud_control_toprecord_port}"
+export DATA_PATH="${DATA_PATH:-./data/datasets/fineweb10B_sp1024}"
+export TOKENIZER_PATH="${TOKENIZER_PATH:-./data/tokenizers/fineweb_1024_bpe.model}"
+export VOCAB_SIZE="${VOCAB_SIZE:-1024}"
+export EVAL_STRIDE="${EVAL_STRIDE:-64}"
+export EVAL_BATCH_SEQS="${EVAL_BATCH_SEQS:-64}"
+export INT8_KEEP_TOK_EMB_FP16="${INT8_KEEP_TOK_EMB_FP16:-1}"
+
+NPROC_PER_NODE="${NPROC_PER_NODE:-8}"
+NNODES="${NNODES:-1}"
+NODE_RANK="${NODE_RANK:-0}"
+MASTER_ADDR="${MASTER_ADDR:-127.0.0.1}"
+MASTER_PORT="${MASTER_PORT:-29500}"
+
+if [[ "$NPROC_PER_NODE" == "1" ]]; then
+  python train_gpt.py 2>&1 | tee "logs/${RUN_ID}.txt"
+else
+  torchrun \
+    --nproc_per_node="$NPROC_PER_NODE" \
+    --nnodes="$NNODES" \
+    --node_rank="$NODE_RANK" \
+    --master_addr="$MASTER_ADDR" \
+    --master_port="$MASTER_PORT" \
+    train_gpt.py 2>&1 | tee "logs/${RUN_ID}.txt"
+fi

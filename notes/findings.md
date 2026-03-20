@@ -324,6 +324,39 @@
     - it improves over always-on and over the looser length-aware settings
   - it still does not beat the raw-loss selective control on BPB, so the novelty remains promising but not yet dominant
 
+## Current candidate stack
+- Candidate A: public-parent control
+  - branch: `codex/toprecord-port`
+  - features:
+    - sliding-window eval
+    - FP16 `tok_emb` export protection
+    - no selective gating
+  - current role:
+    - baseline control for real cloud comparisons
+- Candidate B: practical control
+  - branch: `codex/genesis-v2`
+  - features:
+    - public-parent stack
+    - raw-loss selective gating
+  - current role:
+    - best local gate on the current real-doc fixture
+- Candidate C: novelty candidate
+  - branch: `codex/genesis-v2`
+  - features:
+    - public-parent stack
+    - length-aware benefit gating
+  - current role:
+    - best current novelty lane
+    - packaged for cloud testing, but not yet beating the raw-loss control locally
+- Recommended first cloud order:
+  - Candidate A
+  - Candidate B
+  - Candidate C
+- Hold line for now:
+  - no more local gate tuning
+  - no tokenizer branch yet
+  - no more public ports until real compute results arrive
+
 ## Execution Path Map
 - Entry point: `main()` orchestrates setup, training, validation, export, roundtrip eval, and final LoRA TTT eval.
 - Training loop:
