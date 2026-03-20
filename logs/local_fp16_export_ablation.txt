@@ -1,0 +1,12 @@
+=== INT8_KEEP_TOK_EMB_FP16=0 ===
+keep_tok_emb_fp16:0 tok_emb_passthrough:False payload_bytes:2910272
+pre_quant val_loss:6.9352 val_bpb:4.0537
+post_dequant val_loss:6.9356 val_bpb:4.0539
+delta_loss:+0.0004 delta_bpb:+0.0003
+
+=== INT8_KEEP_TOK_EMB_FP16=1 ===
+keep_tok_emb_fp16:1 tok_emb_passthrough:True payload_bytes:3170368
+pre_quant val_loss:6.9352 val_bpb:4.0537
+post_dequant val_loss:6.9352 val_bpb:4.0537
+delta_loss:-0.0000 delta_bpb:-0.0000
+

@@ -72,6 +72,30 @@
   - on this local slice it is effectively loss-neutral, slightly better on BPB, and materially faster
   - next highest-confidence missing public improvement is still FP16 tied-embedding export protection, because it targets the quantize/dequantize roundtrip gap without changing default training behavior
 
+## FP16 export protection local ablation
+- Setup:
+  - direct local roundtrip harness importing `quantize_state_dict_int8(...)`, `dequantize_state_dict_int8(...)`, and the eval path from `train_gpt.py`
+  - same seed, same freshly initialized tiny model, same `LOCAL_VAL_MAX_SEQS=64` subset
+  - same eval path for pre-quant and post-dequant comparison: `EVAL_STRIDE=64`, `EVAL_BATCH_SEQS=8`
+  - compared baseline export vs `INT8_KEEP_TOK_EMB_FP16=1`
+- Results:
+  - baseline export:
+    - `tok_emb_passthrough=False`
+    - `payload_bytes=2910272`
+    - pre-quant: `val_loss=6.9352`, `val_bpb=4.0537`
+    - post-dequant: `val_loss=6.9356`, `val_bpb=4.0539`
+    - delta: `val_loss +0.0004`, `val_bpb +0.0003`
+  - FP16 tied-embedding protection:
+    - `tok_emb_passthrough=True`
+    - `payload_bytes=3170368`
+    - pre-quant: `val_loss=6.9352`, `val_bpb=4.0537`
+    - post-dequant: `val_loss=6.9352`, `val_bpb=4.0537`
+    - delta: effectively zero on this slice
+- Takeaway:
+  - the patch behaves exactly as intended
+  - keeping `tok_emb.weight` in fp16 removes the measurable local roundtrip regression
+  - the tradeoff is an extra `260096` payload bytes before compression, so this should stay env-gated while we measure final artifact pressure on stronger runs
+
 ## Execution Path Map
 - Entry point: `main()` orchestrates setup, training, validation, export, roundtrip eval, and final LoRA TTT eval.
 - Training loop:

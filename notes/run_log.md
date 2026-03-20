@@ -136,3 +136,109 @@
   - sliding eval: `val_loss=6.9352`, `val_bpb=4.0537`, `runtime_s=0.230`
   - delta: `val_loss +0.0003`, `val_bpb -0.0034`
   - sliding runtime ratio vs standard: `0.354x`
+- FP16 export protection roundtrip command:
+  ```bash
+  cat <<'EOF' >/tmp/fp16_roundtrip_ablation.py
+  import random
+
+  import numpy as np
+  import sentencepiece as spm
+  import torch
+
+  import train_gpt as tg
+
+  args = tg.Hyperparameters()
+  device = torch.device('cuda')
+  random.seed(args.seed)
+  np.random.seed(args.seed)
+  torch.manual_seed(args.seed)
+  torch.cuda.manual_seed_all(args.seed)
+
+  sp = spm.SentencePieceProcessor(model_file=args.tokenizer_path)
+  base_bytes_lut, has_leading_space_lut, is_boundary_token_lut = tg.build_sentencepiece_luts(sp, args.vocab_size, device)
+  val_tokens = tg.load_validation_tokens(args.val_files, args.train_seq_len, args.local_val_max_seqs)
+
+  def build_model():
+      model = tg.GPT(
+          vocab_size=args.vocab_size,
+          num_layers=args.num_layers,
+          model_dim=args.model_dim,
+          num_heads=args.num_heads,
+          num_kv_heads=args.num_kv_heads,
+          mlp_mult=args.mlp_mult,
+          tie_embeddings=args.tie_embeddings,
+          tied_embed_init_std=args.tied_embed_init_std,
+          logit_softcap=args.logit_softcap,
+          rope_base=args.rope_base,
+          qk_gain_init=args.qk_gain_init,
+      ).to(device).bfloat16()
+      for module in model.modules():
+          if isinstance(module, tg.CastedLinear):
+              module.float()
+          if isinstance(module, tg.Rotary):
+              module.inv_freq.data = module.inv_freq.data.float()
+      tg.restore_low_dim_params_to_fp32(model)
+      return model
+
+  def eval_model(model):
+      if 0 < args.eval_stride < args.train_seq_len:
+          return tg.eval_val_sliding(
+              args, model, 0, 1, device, val_tokens,
+              base_bytes_lut, has_leading_space_lut, is_boundary_token_lut,
+              stride=args.eval_stride, batch_seqs=args.eval_batch_seqs,
+          )
+      return tg.eval_val(
+          args, model, 0, 1, device, 8, val_tokens,
+          base_bytes_lut, has_leading_space_lut, is_boundary_token_lut,
+      )
+
+  model = build_model()
+  pre_loss, pre_bpb = eval_model(model)
+  quant_obj, quant_stats = tg.quantize_state_dict_int8(model.state_dict())
+  roundtrip_model = build_model()
+  roundtrip_model.load_state_dict(tg.dequantize_state_dict_int8(quant_obj), strict=True)
+  post_loss, post_bpb = eval_model(roundtrip_model)
+
+  print(
+      f"keep_tok_emb_fp16:{int(tg.INT8_KEEP_TOK_EMB_FP16)} "
+      f"tok_emb_passthrough:{'tok_emb.weight' in quant_obj['passthrough']} "
+      f"payload_bytes:{quant_stats['int8_payload_bytes']}"
+  )
+  print(f"pre_quant val_loss:{pre_loss:.4f} val_bpb:{pre_bpb:.4f}")
+  print(f"post_dequant val_loss:{post_loss:.4f} val_bpb:{post_bpb:.4f}")
+  print(f"delta_loss:{post_loss - pre_loss:+.4f} delta_bpb:{post_bpb - pre_bpb:+.4f}")
+  EOF
+  for flag in 0 1; do
+    . .venv/bin/activate && \
+    PYTHONPATH=. \
+    DATA_PATH=./data/datasets/fineweb10B_sp1024 \
+    TOKENIZER_PATH=./data/tokenizers/fineweb_1024_bpe.model \
+    VOCAB_SIZE=1024 \
+    LOCAL_SMOKE_MODE=1 \
+    LOCAL_VAL_MAX_SEQS=64 \
+    TRAIN_SEQ_LEN=256 \
+    VAL_BATCH_SIZE=2048 \
+    NUM_LAYERS=4 \
+    MODEL_DIM=256 \
+    NUM_HEADS=4 \
+    NUM_KV_HEADS=2 \
+    MLP_MULT=2 \
+    EVAL_STRIDE=64 \
+    EVAL_BATCH_SEQS=8 \
+    INT8_KEEP_TOK_EMB_FP16=$flag \
+    python /tmp/fp16_roundtrip_ablation.py
+  done
+  ```
+- FP16 export protection roundtrip observed result:
+  - baseline export (`INT8_KEEP_TOK_EMB_FP16=0`):
+    - `tok_emb_passthrough=False`
+    - `payload_bytes=2910272`
+    - pre-quant: `val_loss=6.9352`, `val_bpb=4.0537`
+    - post-dequant: `val_loss=6.9356`, `val_bpb=4.0539`
+    - delta: `val_loss +0.0004`, `val_bpb +0.0003`
+  - protected export (`INT8_KEEP_TOK_EMB_FP16=1`):
+    - `tok_emb_passthrough=True`
+    - `payload_bytes=3170368`
+    - pre-quant: `val_loss=6.9352`, `val_bpb=4.0537`
+    - post-dequant: `val_loss=6.9352`, `val_bpb=4.0537`
+    - delta: effectively zero on this slice
