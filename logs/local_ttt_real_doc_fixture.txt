@@ -1,0 +1,7 @@
+fixture shard:data/datasets/fineweb10B_sp1024/fineweb_val_000000.bin doc_count:6 selected:[(0, 523), (1, 1259), (5, 515), (7, 408), (11, 1183), (13, 867)] total_tokens:4755
+case:always_on_ttt mode:standard gain_threshold:- val_loss:6.9295 val_bpb:3.9346 total_docs:6 adapted_docs:6 skipped_docs:0 probe_positive_docs:0 mean_probe_gain:0.0000
+case:raw_loss_selective_ttt mode:standard gain_threshold:- val_loss:6.9295 val_bpb:3.9346 total_docs:6 adapted_docs:0 skipped_docs:6 probe_positive_docs:0 mean_probe_gain:0.0000
+case:pilot_benefit_gain_0.0 mode:benefit gain_threshold:0.0 val_loss:6.9298 val_bpb:3.9348 total_docs:6 adapted_docs:6 skipped_docs:0 probe_positive_docs:6 mean_probe_gain:0.0025
+case:pilot_benefit_gain_1e-4 mode:benefit gain_threshold:1e-4 val_loss:6.9298 val_bpb:3.9348 total_docs:6 adapted_docs:6 skipped_docs:0 probe_positive_docs:6 mean_probe_gain:0.0025
+case:pilot_benefit_gain_5e-4 mode:benefit gain_threshold:5e-4 val_loss:6.9298 val_bpb:3.9348 total_docs:6 adapted_docs:6 skipped_docs:0 probe_positive_docs:6 mean_probe_gain:0.0025
+case:pilot_benefit_gain_1e-3 mode:benefit gain_threshold:1e-3 val_loss:6.9298 val_bpb:3.9348 total_docs:6 adapted_docs:6 skipped_docs:0 probe_positive_docs:6 mean_probe_gain:0.0025

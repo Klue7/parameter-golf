@@ -160,6 +160,31 @@
   - the pilot-benefit gate is mechanically working and is making a distinct skip decision based on measured gain
   - this particular synthetic smoke is too simple to show a benefit signal, so the next step is not code plumbing; it is choosing a better local probe fixture or threshold regime for evaluation
 
+## Pilot-benefit gating on real-doc fixture
+- Fixture:
+  - one real validation shard loaded once into memory: `fineweb_val_000000.bin`
+  - selected 6 actual BOS-delimited docs with lengths:
+    - `(0, 523)`, `(1, 1259)`, `(5, 515)`, `(7, 408)`, `(11, 1183)`, `(13, 867)`
+  - total fixture tokens: `4755`
+  - local model for sweep: `2` layers, `64` model dim, `2` heads, `1` KV head, `LoRA rank 4`
+- Results:
+  - always-on TTT:
+    - `val_loss=6.9295`, `val_bpb=3.9346`
+    - `adapted=6`, `skipped=0`
+  - raw-loss selective TTT (`TTT_SURPRISE_THRESHOLD=6.93`):
+    - `val_loss=6.9295`, `val_bpb=3.9346`
+    - `adapted=0`, `skipped=6`
+  - pilot-benefit gating:
+    - `gain=0.0`: `val_loss=6.9298`, `val_bpb=3.9348`, `adapted=6`, `skipped=0`, `probe_positive=6`, `mean_probe_gain=0.0025`
+    - `gain=1e-4`: same as `0.0`
+    - `gain=5e-4`: same as `0.0`
+    - `gain=1e-3`: same as `0.0`
+- Takeaway:
+  - pilot-benefit gating does show a real positive probe signal on actual docs
+  - within the tested threshold range, the gain is strong enough that every doc clears the gate, so the path is not selective yet
+  - the current best threshold is a four-way tie across `0.0`, `1e-4`, `5e-4`, and `1e-3`
+  - this path is worth carrying forward, but the next experiment should widen the gain threshold range or use a more diverse real-doc fixture to induce an actual adapt/skip split
+
 ## Execution Path Map
 - Entry point: `main()` orchestrates setup, training, validation, export, roundtrip eval, and final LoRA TTT eval.
 - Training loop:

@@ -290,3 +290,47 @@
   - raw-loss selective TTT: `val_loss=6.9365`, `val_bpb=10.0726`
   - pilot-benefit gated TTT: `val_loss=6.9365`, `val_bpb=10.0726`
   - pilot counters: `total=4`, `adapted=0`, `skipped=4`, `probe_positive=0`, `mean_probe_gain=0.0000`
+- Real-doc fixture sweep command:
+  ```bash
+  . .venv/bin/activate && \
+  PYTHONPATH=. \
+  DATA_PATH=./data/datasets/fineweb10B_sp1024 \
+  TOKENIZER_PATH=./data/tokenizers/fineweb_1024_bpe.model \
+  VOCAB_SIZE=1024 \
+  TRAIN_SEQ_LEN=256 \
+  VAL_BATCH_SIZE=1024 \
+  NUM_LAYERS=2 \
+  MODEL_DIM=64 \
+  NUM_HEADS=2 \
+  NUM_KV_HEADS=1 \
+  MLP_MULT=2 \
+  TTT_LORA_RANK=4 \
+  TTT_CHUNK_SIZE=256 \
+  TTT_EVAL_SEQ_LEN=256 \
+  FIXTURE_DOC_COUNT=6 \
+  FIXTURE_MIN_DOC_TOKENS=384 \
+  FIXTURE_MAX_DOC_TOKENS=1536 \
+  TTT_SURPRISE_THRESHOLD=6.93 \
+  TTT_SURPRISE_WARMUP_CHUNKS=1 \
+  TTT_BENEFIT_PROBE_CHUNKS=1 \
+  BENEFIT_GAIN_SWEEP=0.0,1e-4,5e-4,1e-3 \
+  python -u scripts/local_ttt_real_doc_fixture.py
+  ```
+- Real-doc fixture sweep observed result:
+  - fixture: shard `fineweb_val_000000.bin`, docs `(0, 523)`, `(1, 1259)`, `(5, 515)`, `(7, 408)`, `(11, 1183)`, `(13, 867)`, total tokens `4755`
+  - always-on TTT:
+    - `val_loss=6.9295`, `val_bpb=3.9346`
+    - `total_docs=6`, `adapted_docs=6`, `skipped_docs=0`
+  - raw-loss selective TTT:
+    - `val_loss=6.9295`, `val_bpb=3.9346`
+    - `total_docs=6`, `adapted_docs=0`, `skipped_docs=6`
+  - pilot-benefit gain `0.0`:
+    - `val_loss=6.9298`, `val_bpb=3.9348`
+    - `total_docs=6`, `adapted_docs=6`, `skipped_docs=0`
+    - `probe_positive_docs=6`, `mean_probe_gain=0.0025`
+  - pilot-benefit gain `1e-4`:
+    - same as gain `0.0`
+  - pilot-benefit gain `5e-4`:
+    - same as gain `0.0`
+  - pilot-benefit gain `1e-3`:
+    - same as gain `0.0`
