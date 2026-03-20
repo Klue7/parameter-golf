@@ -1,0 +1,4 @@
+ttt_selective_docs total:9 adapted:5 skipped:4
+sliding_eval val_loss:6.9358 val_bpb:4.0354 stride:64
+roundtrip_eval val_loss:6.9358 val_bpb:4.0354 delta_loss:-0.0000 delta_bpb:-0.0000 tok_emb_passthrough:True payload_bytes:3170368
+selective_ttt val_loss:6.9210 val_bpb:4.0246 threshold:6.93

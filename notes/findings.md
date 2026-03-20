@@ -124,6 +124,21 @@
   - broad `norm,bias` passthrough does not buy anything measurable here
   - the default control-tensor protections appear sufficient for this tiny setup, so the next useful map expansion should target other large, semantically important tensors rather than more low-dimensional groups
 
+## Genesis-v2 integration status
+- Branch base:
+  - `codex/genesis-v2` now starts from `codex/toprecord-port` and includes the selective-TTT patch from `codex/genesis-v1`
+- Integration result:
+  - selective-TTT cherry-pick applied cleanly on top of sliding eval and FP16 `tok_emb` export protection
+  - default behavior remains unchanged when selective mode is off
+- Tiny integrated smoke:
+  - sliding eval: `val_loss=6.9358`, `val_bpb=4.0354`
+  - roundtrip with `INT8_KEEP_TOK_EMB_FP16=1`: zero measurable delta on this slice, `tok_emb_passthrough=True`
+  - selective TTT executed with `ttt_selective_docs total:9 adapted:5 skipped:4`
+  - selective TTT result: `val_loss=6.9210`, `val_bpb=4.0246`
+- Status:
+  - the integrated branch is locally stable for smoke-level work
+  - the next best novelty change is to replace raw-loss gating with pilot-benefit gating so continuation depends on measured improvement, not just difficulty
+
 ## Execution Path Map
 - Entry point: `main()` orchestrates setup, training, validation, export, roundtrip eval, and final LoRA TTT eval.
 - Training loop:
