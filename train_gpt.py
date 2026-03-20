@@ -49,6 +49,8 @@ class Hyperparameters:
     val_batch_size = int(os.environ.get("VAL_BATCH_SIZE", 524_288))
     val_loss_every = int(os.environ.get("VAL_LOSS_EVERY", 1000))
     train_log_every = int(os.environ.get("TRAIN_LOG_EVERY", 200))
+    local_smoke_mode = bool(int(os.environ.get("LOCAL_SMOKE_MODE", "0")))
+    local_val_max_seqs = int(os.environ.get("LOCAL_VAL_MAX_SEQS", 0))
 
     # Training length.
     iterations = int(os.environ.get("ITERATIONS", 20000))
@@ -211,13 +213,15 @@ def build_sentencepiece_luts(
     )
 
 
-def load_validation_tokens(pattern: str, seq_len: int) -> Tensor:
+def load_validation_tokens(pattern: str, seq_len: int, max_seqs: int = 0) -> Tensor:
     files = [Path(p) for p in sorted(glob.glob(pattern))]
     if not files:
         raise FileNotFoundError(f"No files found for pattern: {pattern}")
     # The export pipeline writes the fixed first-50k-doc validation set to fineweb_val_*.
     tokens = torch.cat([load_data_shard(file) for file in files]).contiguous()
     usable = ((tokens.numel() - 1) // seq_len) * seq_len
+    if max_seqs > 0:
+        usable = min(usable, max_seqs * seq_len)
     if usable <= 0:
         raise ValueError(f"Validation split is too short for TRAIN_SEQ_LEN={seq_len}")
     return tokens[: usable + 1]
@@ -1032,22 +1036,36 @@ def main() -> None:
     torch.manual_seed(args.seed)
     torch.cuda.manual_seed_all(args.seed)
 
-    if not args.tokenizer_path.endswith(".model"):
-        raise ValueError(f"Script only setup for SentencePiece .model file: {args.tokenizer_path}")
-    sp = spm.SentencePieceProcessor(model_file=args.tokenizer_path)
-    if int(sp.vocab_size()) != args.vocab_size:
-        raise ValueError(
-            f"VOCAB_SIZE={args.vocab_size} does not match tokenizer vocab_size={int(sp.vocab_size())}"
-        )
     dataset_dir = Path(args.data_path).resolve()
     actual_train_files = len(list(dataset_dir.glob("fineweb_train_*.bin")))
-    val_tokens = load_validation_tokens(args.val_files, args.train_seq_len)
-    base_bytes_lut, has_leading_space_lut, is_boundary_token_lut = build_sentencepiece_luts(
-        sp, args.vocab_size, device
-    )
-    log0(f"val_bpb:enabled tokenizer_kind=sentencepiece tokenizer_path={args.tokenizer_path}")
+    log0(f"local_smoke_mode:{int(args.local_smoke_mode)}")
+    val_tokens = None
+    base_bytes_lut = None
+    has_leading_space_lut = None
+    is_boundary_token_lut = None
+    if args.val_loss_every > 0 or not args.local_smoke_mode:
+        local_val_max_seqs = args.local_val_max_seqs if args.local_smoke_mode else 0
+        if not args.tokenizer_path.endswith(".model"):
+            raise ValueError(f"Script only setup for SentencePiece .model file: {args.tokenizer_path}")
+        sp = spm.SentencePieceProcessor(model_file=args.tokenizer_path)
+        if int(sp.vocab_size()) != args.vocab_size:
+            raise ValueError(
+                f"VOCAB_SIZE={args.vocab_size} does not match tokenizer vocab_size={int(sp.vocab_size())}"
+            )
+        val_tokens = load_validation_tokens(args.val_files, args.train_seq_len, max_seqs=local_val_max_seqs)
+        base_bytes_lut, has_leading_space_lut, is_boundary_token_lut = build_sentencepiece_luts(
+            sp, args.vocab_size, device
+        )
+        log0(f"val_bpb:enabled tokenizer_kind=sentencepiece tokenizer_path={args.tokenizer_path}")
+        log0(f"val_loader:shards pattern={args.val_files} tokens:{val_tokens.numel() - 1}")
+        if local_val_max_seqs > 0:
+            log0(
+                f"val_loader:local_smoke_subset max_seqs:{local_val_max_seqs} "
+                f"subset_tokens:{val_tokens.numel() - 1}"
+            )
+    else:
+        log0("val_bpb:disabled local_smoke_mode=1")
     log0(f"train_loader:dataset:{dataset_dir.name} train_shards:{actual_train_files}")
-    log0(f"val_loader:shards pattern={args.val_files} tokens:{val_tokens.numel() - 1}")
 
     # -----------------------------
     # MODEL + OPTIMIZER SETUP
@@ -1205,8 +1223,15 @@ def main() -> None:
     while True:
         last_step = step == args.iterations or (stop_after_step is not None and step >= stop_after_step)
 
-        should_validate = last_step or (args.val_loss_every > 0 and step % args.val_loss_every == 0)
+        should_validate = (
+            (args.val_loss_every > 0 and step % args.val_loss_every == 0 and not (args.local_smoke_mode and last_step))
+            or (last_step and not args.local_smoke_mode)
+        )
         if should_validate:
+            assert val_tokens is not None
+            assert base_bytes_lut is not None
+            assert has_leading_space_lut is not None
+            assert is_boundary_token_lut is not None
             torch.cuda.synchronize()
             training_time_ms += 1000.0 * (time.perf_counter() - t0)
             val_loss, val_bpb = eval_val(
@@ -1290,6 +1315,12 @@ def main() -> None:
         f"peak memory allocated: {torch.cuda.max_memory_allocated() // 1024 // 1024} MiB "
         f"reserved: {torch.cuda.max_memory_reserved() // 1024 // 1024} MiB"
     )
+
+    if args.local_smoke_mode:
+        log0("local_smoke_mode: skipping final serialization, int8 roundtrip eval, and TTT eval")
+        if distributed:
+            dist.destroy_process_group()
+        return
 
     # -----------------------------
     # SERIALIZATION + ROUNDTRIP VALIDATION

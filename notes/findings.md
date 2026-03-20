@@ -1,0 +1,94 @@
+# Findings
+
+## 2026-03-20 Initial scan
+- Repo cloned from `https://github.com/openai/parameter-golf.git` at commit `b774930`.
+- Root `train_gpt.py` is 1372 lines, still under the repo's 1500-line cap.
+- Root `train_gpt.py` defaults:
+  - `VOCAB_SIZE=1024`
+  - `NUM_LAYERS=9`
+  - `MODEL_DIM=512`
+  - `NUM_HEADS=8`
+  - `NUM_KV_HEADS=4`
+  - `MLP_MULT=2`
+  - `TRAIN_SEQ_LEN=1024`
+  - `TRAIN_BATCH_TOKENS=524288`
+  - `ITERATIONS=20000`
+  - `MAX_WALLCLOCK_SECONDS=600`
+- Root evaluation paths:
+  - `eval_val(...)` for flat-stream loss and BPB
+  - int8 + zlib export roundtrip validation
+  - `eval_val_ttt_lora(...)` as the final printed challenge score path
+- Existing document-aware logic:
+  - BOS-based document segmentation via `_find_docs`
+  - chunked per-document windows via `_compute_chunk_window`
+  - per-document LoRA reset between documents
+- Existing LoRA / TTT logic:
+  - rank-8 LoRA defaults
+  - adapters on `lm_head`, `c_q`, and `c_v`
+  - one Adam step per chunk during eval
+- Existing quantization/export path:
+  - per-row int8 for 2D tensors
+  - per-tensor int8 for vectors and scalars
+  - fp16 passthrough for small float tensors
+  - zlib-compressed `final_model.int8.ptz`
+- Baseline warning: the repo root is not the same as the naive baseline record. The naive baseline snapshot is `records/track_10min_16mb/2026-03-17_NaiveBaseline/`.
+- Current top record shown in the repo README: `1.1748` from `2026-03-19_SlidingWindow_FP16Emb_10L_MuonWD_OvertoneInit`.
+- Local environment observed during scan:
+  - Ubuntu 24.04.3 LTS on WSL2 kernel `6.6.87.2-microsoft-standard-WSL2`
+  - Python `3.12.3`
+  - GPU visible: `NVIDIA GeForce RTX 5050 Laptop GPU`
+  - Missing before setup: `pip`, `torch`, `numpy`, `sentencepiece`, `datasets`, `huggingface_hub`, `tqdm`
+
+## Execution Path Map
+- Entry point: `main()` orchestrates setup, training, validation, export, roundtrip eval, and final LoRA TTT eval.
+- Training loop:
+  - `DistributedTokenLoader.next_batch(...)` slices next-token training batches from the shard stream.
+  - `GPT.forward(...)` computes the model loss, optionally with LoRA deltas applied.
+  - `main()` runs grad accumulation, optimizer stepping, periodic train logging, and wallclock-based early stop.
+- Standard validation path:
+  - `load_validation_tokens(...)` loads `fineweb_val_*` into a flat token tensor and preserves the `+1` target-shift token.
+  - `build_sentencepiece_luts(...)` prepares token-byte lookup tables for tokenizer-agnostic BPB.
+  - `eval_val(...)` evaluates non-overlapping sequence chunks over the loaded validation tensor and returns `(val_loss, val_bpb)`.
+- Sliding-window / strided evaluation:
+  - Not present in the current root `train_gpt.py`.
+  - Sliding-window logic exists only in record snapshots under `records/...`, not in the root script.
+- Document boundary handling:
+  - `BOS_ID = 1` marks document starts.
+  - `_find_docs(...)` segments the validation stream into document spans using BOS positions.
+  - `_compute_chunk_window(...)` turns each document into chunk-local context windows for TTT eval.
+- LoRA / TTT document-local adaptation:
+  - `BatchedLinearLoRA` and `BatchedTTTLoRA` define per-batch LoRA weights for `lm_head`, `c_q`, and `c_v`.
+  - `_build_ttt_optimizer(...)` and `_reset_ttt_optimizer(...)` manage the per-document TTT optimizer state.
+  - `eval_val_ttt_lora(...)` is the full document-local adaptation path:
+    - load validation tokens
+    - segment docs with `_find_docs(...)`
+    - batch and sort docs by length
+    - score each chunk first
+    - then adapt LoRA weights on non-final chunks only
+    - reset adapters between document batches
+- Export / quantization / roundtrip evaluation:
+  - `quantize_state_dict_int8(...)` creates the int8-per-row / int8-per-tensor export object.
+  - `dequantize_state_dict_int8(...)` restores tensors from the compressed export object.
+  - `main()` writes `final_model.pt`, writes `final_model.int8.ptz`, reloads it, then re-runs `eval_val(...)` as the roundtrip check.
+  - `main()` then runs `eval_val_ttt_lora(...)` as the final printed competition score path.
+- Local-only helpers:
+  - `LOCAL_SMOKE_MODE` skips forced final validation at the last step and exits before serialization, roundtrip eval, and TTT eval.
+  - `LOCAL_VAL_MAX_SEQS` only matters when `LOCAL_SMOKE_MODE=1`; it caps validation to the first `LOCAL_VAL_MAX_SEQS` sequences inside `load_validation_tokens(...)`.
+- Narrowest Genesis-Golf v1 insertion point:
+  - `eval_val_ttt_lora(...)` inside the per-chunk loop, after `ptl = base_model(...)` is computed and before the current unconditional adaptation step on non-final chunks.
+  - That location already has:
+    - per-doc chunk losses
+    - a chunk-local context window
+    - the existing `mask` for trainable chunks
+    - a clean reset boundary between documents
+  - This is the narrowest place to add:
+    - cheap first-pass surprise score
+    - threshold decision
+    - adapt only on hard docs or windows
+    - reset afterward
+- What should stay untouched for now:
+  - `DistributedTokenLoader` and training data flow
+  - `eval_val(...)` flat-stream baseline path
+  - `quantize_state_dict_int8(...)` and `dequantize_state_dict_int8(...)`
+  - `GPT.forward(...)` core model behavior
+  - local-only flags beyond the local-lab branch
