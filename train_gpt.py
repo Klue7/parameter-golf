@@ -45,12 +45,20 @@ class Hyperparameters:
     run_id = os.environ.get("RUN_ID", str(uuid.uuid4()))
     seed = int(os.environ.get("SEED", 1337))
 
-    # Validation cadence and batch size. Validation always uses the full fineweb_val split.
+    # Validation cadence and batch size. Validation always uses the full fineweb_val split by default.
     val_batch_size = int(os.environ.get("VAL_BATCH_SIZE", 524_288))
     val_loss_every = int(os.environ.get("VAL_LOSS_EVERY", 1000))
     train_log_every = int(os.environ.get("TRAIN_LOG_EVERY", 200))
     local_smoke_mode = bool(int(os.environ.get("LOCAL_SMOKE_MODE", "0")))
     local_val_max_seqs = int(os.environ.get("LOCAL_VAL_MAX_SEQS", 0))
+    debug_initial_val_max_batches = int(os.environ.get("DEBUG_INITIAL_VAL_MAX_BATCHES", 0))
+    debug_initial_val_max_tokens = int(os.environ.get("DEBUG_INITIAL_VAL_MAX_TOKENS", 0))
+    debug_final_val_max_batches = int(os.environ.get("DEBUG_FINAL_VAL_MAX_BATCHES", 0))
+    debug_final_val_max_tokens = int(os.environ.get("DEBUG_FINAL_VAL_MAX_TOKENS", 0))
+    debug_roundtrip_val_max_batches = int(os.environ.get("DEBUG_ROUNDTRIP_VAL_MAX_BATCHES", 0))
+    debug_roundtrip_val_max_tokens = int(os.environ.get("DEBUG_ROUNDTRIP_VAL_MAX_TOKENS", 0))
+    debug_final_ttt_val_max_batches = int(os.environ.get("DEBUG_FINAL_TTT_VAL_MAX_BATCHES", 0))
+    debug_final_ttt_val_max_tokens = int(os.environ.get("DEBUG_FINAL_TTT_VAL_MAX_TOKENS", 0))
     eval_stride = int(os.environ.get("EVAL_STRIDE", 0))
     eval_batch_seqs = int(os.environ.get("EVAL_BATCH_SEQS", 32))
 
@@ -373,6 +381,65 @@ def eval_val_sliding(
     tokens_per_byte = token_count.item() / byte_count.item()
     base_model.train()
     return float(val_loss), float(bits_per_token * tokens_per_byte)
+
+
+def compute_debug_val_cap_tokens(
+    args: Hyperparameters,
+    *,
+    stage: str,
+    world_size: int,
+    grad_accum_steps: int,
+) -> int:
+    if stage == "initial_val":
+        max_tokens = args.debug_initial_val_max_tokens
+        max_batches = args.debug_initial_val_max_batches
+    elif stage == "final_val":
+        max_tokens = args.debug_final_val_max_tokens
+        max_batches = args.debug_final_val_max_batches
+    elif stage == "roundtrip":
+        max_tokens = args.debug_roundtrip_val_max_tokens
+        max_batches = args.debug_roundtrip_val_max_batches
+    elif stage == "final_ttt":
+        max_tokens = args.debug_final_ttt_val_max_tokens
+        max_batches = args.debug_final_ttt_val_max_batches
+    else:
+        raise ValueError(f"Unknown debug validation stage: {stage}")
+
+    if max_tokens > 0:
+        return max_tokens
+
+    if max_batches <= 0:
+        return 0
+
+    if 0 < args.eval_stride < args.train_seq_len:
+        return max_batches * args.eval_batch_seqs * args.train_seq_len
+
+    local_batch_tokens = args.val_batch_size // (world_size * grad_accum_steps)
+    if local_batch_tokens < args.train_seq_len:
+        return args.train_seq_len
+    local_batch_seqs = max(local_batch_tokens // args.train_seq_len, 1)
+    return max_batches * local_batch_seqs * args.train_seq_len * world_size
+
+
+def cap_validation_tokens_for_debug(
+    args: Hyperparameters,
+    val_tokens: Tensor,
+    *,
+    stage: str,
+    world_size: int,
+    grad_accum_steps: int,
+) -> tuple[Tensor, int]:
+    max_tokens = compute_debug_val_cap_tokens(
+        args,
+        stage=stage,
+        world_size=world_size,
+        grad_accum_steps=grad_accum_steps,
+    )
+    if max_tokens <= 0:
+        return val_tokens, 0
+
+    capped_tokens = max(args.train_seq_len, min(max_tokens, val_tokens.numel() - 1))
+    return val_tokens[: capped_tokens + 1], capped_tokens
 
 # -----------------------------
 # POST-TRAINING QUANTIZATION
@@ -1371,11 +1438,13 @@ def eval_val_ttt_lora(
     base_bytes_lut: Tensor,
     has_leading_space_lut: Tensor,
     is_boundary_token_lut: Tensor,
+    all_tokens: Tensor | None = None,
 ) -> tuple[float, float]:
     """Evaluate with batched LoRA test-time training. Returns (val_loss, val_bpb)."""
     # Load validation tokens and find document boundaries
-    files = sorted(glob.glob(args.val_files))
-    all_tokens = torch.cat([load_data_shard(Path(f)) for f in files])
+    if all_tokens is None:
+        files = sorted(glob.glob(args.val_files))
+        all_tokens = torch.cat([load_data_shard(Path(f)) for f in files])
     if args.local_smoke_mode and args.local_val_max_seqs > 0:
         max_tokens = args.local_val_max_seqs * args.train_seq_len + 1
         all_tokens = all_tokens[: min(all_tokens.numel(), max_tokens)]
@@ -1418,6 +1487,7 @@ def main() -> None:
 
     code = Path(__file__).read_text(encoding="utf-8")
     args = Hyperparameters()
+    control_debug_stages = os.environ.get("CONTROL_DEBUG_STAGES", "0") == "1"
     zeropower_via_newtonschulz5 = torch.compile(zeropower_via_newtonschulz5)
 
     # -----------------------------
@@ -1463,10 +1533,18 @@ def main() -> None:
         if not master_process:
             return
         if console:
-            print(msg)
+            print(msg, flush=True)
         if logfile is not None:
             with open(logfile, "a", encoding="utf-8") as f:
-                print(msg, file=f)
+                print(msg, file=f, flush=True)
+
+    def stage0(name: str, rc: int | None = None) -> None:
+        if not control_debug_stages:
+            return
+        if rc is None:
+            log0(f"[stage] {name}")
+        else:
+            log0(f"[stage] {name} rc={rc}")
 
     log0(code, console=False)
     log0("=" * 100, console=False)
@@ -1675,6 +1753,7 @@ def main() -> None:
     t0 = time.perf_counter()
 
     step = 0
+    stage0("train:start")
     while True:
         last_step = step == args.iterations or (stop_after_step is not None and step >= stop_after_step)
 
@@ -1687,8 +1766,22 @@ def main() -> None:
             assert base_bytes_lut is not None
             assert has_leading_space_lut is not None
             assert is_boundary_token_lut is not None
+            debug_val_stage = "final_val" if last_step else "initial_val" if step == 0 else None
+            if debug_val_stage is not None:
+                stage0(f"{debug_val_stage}:start")
             torch.cuda.synchronize()
             training_time_ms += 1000.0 * (time.perf_counter() - t0)
+            eval_tokens = val_tokens
+            if debug_val_stage is not None:
+                eval_tokens, capped_tokens = cap_validation_tokens_for_debug(
+                    args,
+                    val_tokens,
+                    stage=debug_val_stage,
+                    world_size=world_size,
+                    grad_accum_steps=grad_accum_steps,
+                )
+                if capped_tokens > 0 and control_debug_stages:
+                    log0(f"[stage] {debug_val_stage}:cap_tokens={capped_tokens}")
             if 0 < args.eval_stride < args.train_seq_len:
                 val_loss, val_bpb = eval_val_sliding(
                     args,
@@ -1696,7 +1789,7 @@ def main() -> None:
                     rank,
                     world_size,
                     device,
-                    val_tokens,
+                    eval_tokens,
                     base_bytes_lut,
                     has_leading_space_lut,
                     is_boundary_token_lut,
@@ -1711,7 +1804,7 @@ def main() -> None:
                     world_size,
                     device,
                     grad_accum_steps,
-                    val_tokens,
+                    eval_tokens,
                     base_bytes_lut,
                     has_leading_space_lut,
                     is_boundary_token_lut,
@@ -1720,6 +1813,8 @@ def main() -> None:
                 f"step:{step}/{args.iterations} val_loss:{val_loss:.4f} val_bpb:{val_bpb:.4f} "
                 f"train_time:{training_time_ms:.0f}ms step_avg:{training_time_ms / max(step, 1):.2f}ms"
             )
+            if debug_val_stage is not None:
+                stage0(f"{debug_val_stage}:done", 0)
             torch.cuda.synchronize()
             t0 = time.perf_counter()
 
@@ -1785,6 +1880,7 @@ def main() -> None:
         f"peak memory allocated: {torch.cuda.max_memory_allocated() // 1024 // 1024} MiB "
         f"reserved: {torch.cuda.max_memory_reserved() // 1024 // 1024} MiB"
     )
+    stage0("train:done", 0)
 
     if args.local_smoke_mode:
         log0("local_smoke_mode: skipping final serialization, int8 roundtrip eval, and TTT eval")
@@ -1798,6 +1894,7 @@ def main() -> None:
     # Save the raw state (useful for debugging/loading in PyTorch directly), then always produce
     # the compressed int8+zlib artifact and validate the round-tripped weights.
 
+    stage0("export:start")
     if master_process:
         torch.save(base_model.state_dict(), "final_model.pt")
         model_bytes = os.path.getsize("final_model.pt")
@@ -1823,15 +1920,26 @@ def main() -> None:
             f"(payload:{quant_stats['int8_payload_bytes']} raw_torch:{quant_raw_bytes} payload_ratio:{ratio:.2f}x)"
         )
         log0(f"Total submission size int8+zlib: {quant_file_bytes + code_bytes} bytes")
+    stage0("export:done", 0)
 
     if distributed:
         dist.barrier()
+    stage0("roundtrip:start")
     with open("final_model.int8.ptz", "rb") as f:
         quant_blob_disk = f.read()
     quant_state = torch.load(io.BytesIO(zlib.decompress(quant_blob_disk)), map_location="cpu")
     base_model.load_state_dict(dequantize_state_dict_int8(quant_state), strict=True)
     torch.cuda.synchronize()
     t_qeval = time.perf_counter()
+    roundtrip_tokens, roundtrip_cap_tokens = cap_validation_tokens_for_debug(
+        args,
+        val_tokens,
+        stage="roundtrip",
+        world_size=world_size,
+        grad_accum_steps=grad_accum_steps,
+    )
+    if roundtrip_cap_tokens > 0:
+        stage0(f"roundtrip:cap_tokens={roundtrip_cap_tokens}")
     if 0 < args.eval_stride < args.train_seq_len:
         log0(f"final_eval_mode:sliding_window stride:{args.eval_stride} batch_seqs:{args.eval_batch_seqs}")
         q_val_loss, q_val_bpb = eval_val_sliding(
@@ -1840,7 +1948,7 @@ def main() -> None:
             rank,
             world_size,
             device,
-            val_tokens,
+            roundtrip_tokens,
             base_bytes_lut,
             has_leading_space_lut,
             is_boundary_token_lut,
@@ -1856,7 +1964,7 @@ def main() -> None:
             world_size,
             device,
             grad_accum_steps,
-            val_tokens,
+            roundtrip_tokens,
             base_bytes_lut,
             has_leading_space_lut,
             is_boundary_token_lut,
@@ -1867,20 +1975,33 @@ def main() -> None:
         f"eval_time:{1000.0 * (time.perf_counter() - t_qeval):.0f}ms"
     )
     log0(f"final_int8_zlib_roundtrip_exact val_loss:{q_val_loss:.8f} val_bpb:{q_val_bpb:.8f}")
+    stage0("roundtrip:done", 0)
 
     # LoRA test-time training evaluation (the competition score)
+    stage0("final_ttt:start")
     torch._dynamo.reset()
     torch.cuda.synchronize()
     t_ttt = time.perf_counter()
+    final_ttt_tokens, final_ttt_cap_tokens = cap_validation_tokens_for_debug(
+        args,
+        val_tokens,
+        stage="final_ttt",
+        world_size=world_size,
+        grad_accum_steps=grad_accum_steps,
+    )
+    if final_ttt_cap_tokens > 0:
+        stage0(f"final_ttt:cap_tokens={final_ttt_cap_tokens}")
     ttt_val_loss, ttt_val_bpb = eval_val_ttt_lora(
         args, base_model, rank, world_size, device,
         base_bytes_lut, has_leading_space_lut, is_boundary_token_lut,
+        all_tokens=final_ttt_tokens,
     )
     torch.cuda.synchronize()
     log0(
         f"final_int8_ttt_lora val_loss:{ttt_val_loss:.4f} val_bpb:{ttt_val_bpb:.4f} "
         f"eval_time:{1000.0 * (time.perf_counter() - t_ttt):.0f}ms"
     )
+    stage0("final_ttt:done", 0)
 
     if distributed:
         dist.destroy_process_group()
