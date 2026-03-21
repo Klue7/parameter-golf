@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-set -euo pipefail
+set -Eeuo pipefail
 
 ROOT="$(git rev-parse --show-toplevel)"
 CURRENT_BRANCH="$(git -C "$ROOT" rev-parse --abbrev-ref HEAD)"
@@ -33,6 +33,17 @@ export ITERATIONS="${ITERATIONS:-$MAX_STEPS}"
 export EVAL_STRIDE="${EVAL_STRIDE:-64}"
 export EVAL_BATCH_SEQS="${EVAL_BATCH_SEQS:-64}"
 export INT8_KEEP_TOK_EMB_FP16="${INT8_KEEP_TOK_EMB_FP16:-1}"
+export CONTROL_DEBUG_STAGES="${CONTROL_DEBUG_STAGES:-0}"
+
+stage_msg() {
+  if [[ "${CONTROL_DEBUG_STAGES}" == "1" ]]; then
+    echo "$*"
+  fi
+}
+
+if [[ "${CONTROL_DEBUG_STAGES}" == "1" ]]; then
+  trap 'rc=$?; echo "[stage] launcher:err line=${BASH_LINENO[0]} rc=${rc}" >&2' ERR
+fi
 
 NPROC_PER_NODE="${NPROC_PER_NODE:-8}"
 NNODES="${NNODES:-1}"
@@ -41,8 +52,11 @@ MASTER_ADDR="${MASTER_ADDR:-127.0.0.1}"
 MASTER_PORT="${MASTER_PORT:-29500}"
 
 if [[ "$NPROC_PER_NODE" == "1" ]]; then
+  stage_msg "[stage] launcher:python:start workdir=${WORKDIR} run_id=${RUN_ID}"
   python train_gpt.py 2>&1 | tee "logs/${RUN_ID}.txt"
+  rc=${PIPESTATUS[0]}
 else
+  stage_msg "[stage] launcher:torchrun:start workdir=${WORKDIR} run_id=${RUN_ID} nproc=${NPROC_PER_NODE}"
   torchrun \
     --nproc_per_node="$NPROC_PER_NODE" \
     --nnodes="$NNODES" \
@@ -50,4 +64,8 @@ else
     --master_addr="$MASTER_ADDR" \
     --master_port="$MASTER_PORT" \
     train_gpt.py 2>&1 | tee "logs/${RUN_ID}.txt"
+  rc=${PIPESTATUS[0]}
 fi
+
+stage_msg "[stage] launcher:python:done rc=${rc}"
+exit "${rc}"
