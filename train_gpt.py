@@ -1077,6 +1077,7 @@ def main() -> None:
 
     code = Path(__file__).read_text(encoding="utf-8")
     args = Hyperparameters()
+    control_debug_stages = os.environ.get("CONTROL_DEBUG_STAGES", "0") == "1"
     zeropower_via_newtonschulz5 = torch.compile(zeropower_via_newtonschulz5)
 
     # -----------------------------
@@ -1126,6 +1127,14 @@ def main() -> None:
         if logfile is not None:
             with open(logfile, "a", encoding="utf-8") as f:
                 print(msg, file=f)
+
+    def stage0(name: str, rc: int | None = None) -> None:
+        if not control_debug_stages:
+            return
+        if rc is None:
+            log0(f"[stage] {name}")
+        else:
+            log0(f"[stage] {name} rc={rc}")
 
     log0(code, console=False)
     log0("=" * 100, console=False)
@@ -1334,6 +1343,7 @@ def main() -> None:
     t0 = time.perf_counter()
 
     step = 0
+    stage0("train:start")
     while True:
         last_step = step == args.iterations or (stop_after_step is not None and step >= stop_after_step)
 
@@ -1440,6 +1450,7 @@ def main() -> None:
         if stop_after_step is None and reached_cap:
             stop_after_step = step
 
+    stage0("train:done", 0)
     log0(
         f"peak memory allocated: {torch.cuda.max_memory_allocated() // 1024 // 1024} MiB "
         f"reserved: {torch.cuda.max_memory_reserved() // 1024 // 1024} MiB"
@@ -1457,6 +1468,7 @@ def main() -> None:
     # Save the raw state (useful for debugging/loading in PyTorch directly), then always produce
     # the compressed int8+zlib artifact and validate the round-tripped weights.
 
+    stage0("export:start")
     if master_process:
         torch.save(base_model.state_dict(), "final_model.pt")
         model_bytes = os.path.getsize("final_model.pt")
@@ -1482,9 +1494,11 @@ def main() -> None:
             f"(payload:{quant_stats['int8_payload_bytes']} raw_torch:{quant_raw_bytes} payload_ratio:{ratio:.2f}x)"
         )
         log0(f"Total submission size int8+zlib: {quant_file_bytes + code_bytes} bytes")
+    stage0("export:done", 0)
 
     if distributed:
         dist.barrier()
+    stage0("roundtrip:start")
     with open("final_model.int8.ptz", "rb") as f:
         quant_blob_disk = f.read()
     quant_state = torch.load(io.BytesIO(zlib.decompress(quant_blob_disk)), map_location="cpu")
@@ -1526,8 +1540,10 @@ def main() -> None:
         f"eval_time:{1000.0 * (time.perf_counter() - t_qeval):.0f}ms"
     )
     log0(f"final_int8_zlib_roundtrip_exact val_loss:{q_val_loss:.8f} val_bpb:{q_val_bpb:.8f}")
+    stage0("roundtrip:done", 0)
 
     # LoRA test-time training evaluation (the competition score)
+    stage0("final_ttt:start")
     torch._dynamo.reset()
     torch.cuda.synchronize()
     t_ttt = time.perf_counter()
@@ -1540,6 +1556,7 @@ def main() -> None:
         f"final_int8_ttt_lora val_loss:{ttt_val_loss:.4f} val_bpb:{ttt_val_bpb:.4f} "
         f"eval_time:{1000.0 * (time.perf_counter() - t_ttt):.0f}ms"
     )
+    stage0("final_ttt:done", 0)
 
     if distributed:
         dist.destroy_process_group()
