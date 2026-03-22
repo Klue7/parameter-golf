@@ -422,3 +422,91 @@
   - only documents at or above the threshold continue into LoRA adaptation
   - document reset boundaries stay unchanged
 - Default behavior remains unchanged when the flag is off.
+
+## 2026-03-22 Current Candidate Stack
+- Mainline:
+  - Candidate A
+  - public-parent control with sliding eval and FP16 `tok_emb` export protection
+- Secondary/reference:
+  - Candidate C
+  - benefit-gated lane kept as the current novelty reference, but not the leader
+- Eliminated:
+  - Candidate B
+  - raw-loss selective gate is out under the cloud harness used so far
+
+## 2026-03-22 Cloud Results Snapshot
+- Screening (`65536` restored caps):
+  - A: artifact `13595419`, roundtrip `1.37737236`, final TTT `1.3741`, wall clock `510s`
+  - B: artifact `14057276`, roundtrip `1.37761381`, final TTT `1.3808`, wall clock `455s`
+  - C: artifact `13936986`, roundtrip `1.37166648`, final TTT `1.3743`, wall clock `476s`
+- Higher fidelity (`262144` restored caps):
+  - C: artifact `13567324`, roundtrip `1.33731142`, final TTT `1.3385`, wall clock `535s`
+  - A: artifact `13861161`, roundtrip `1.33528246`, final TTT `1.3346`, wall clock `494s`
+- A-only restored calibration:
+  - `1M` restored caps: artifact `13657783`, roundtrip `1.35607097`, final TTT `1.3554`, wall clock `524s`
+  - uncapped restored: artifact `13317805`, roundtrip `1.34526098`, final TTT `1.3448`, wall clock unavailable because the SSH footer was lost
+- C uncapped restored:
+  - artifact `13775805`, roundtrip `1.34633013`
+  - final TTT did not finish and the run was aborted after the final TTT stage exceeded the current credit budget
+
+## 2026-03-22 A Stability Analysis
+- A drifts materially across restored-eval fidelity levels.
+- Roundtrip exact BPB:
+  - `65536` caps -> `1.37737236`
+  - `262144` caps -> `1.33528246`
+  - `1M` restored caps -> `1.35607097`
+  - uncapped restored -> `1.34526098`
+- Final TTT BPB:
+  - `65536` caps -> `1.3741`
+  - `262144` caps -> `1.3346`
+  - `1M` restored caps -> `1.3554`
+  - uncapped restored -> `1.3448`
+- Drift summary:
+  - the movement is not isolated to only roundtrip or only final TTT
+  - both restored metrics move by roughly the same order of magnitude as cap fidelity changes
+  - the `262144` run was too optimistic, the `1M` run was too pessimistic relative to uncapped restored, and the uncapped result currently remains the best available truth anchor for A
+- Practical consequence:
+  - next cloud work should treat A as the mainline, but prioritize restored-metric stability and export/compression preservation instead of more gating theory
+
+## 2026-03-22 Artifact Preservation Microstudy
+- Reconfirmed the earlier finding that `tok_emb.weight` is still the only clearly justified FP16 passthrough candidate in the local roundtrip harness.
+- Tested one additional narrow tensor candidate beyond `tok_emb`: the last block `mlp.proj.weight`
+  - rationale:
+    - it is a single untied late-stage matrix
+    - it directly writes back into the final residual stream before the output path
+    - if preserving one extra non-embedding matrix helps nowhere, broader matrix passthrough is likely poor byte economics
+- Result:
+  - baseline current export:
+    - payload `2910272`
+    - post-roundtrip BPB `4.0539`
+    - roundtrip delta `+0.0003`
+  - `tok_emb.weight` only:
+    - payload `3170368`
+    - post-roundtrip BPB `4.0537`
+    - roundtrip delta effectively `0.0000`
+    - extra bytes vs baseline: `260096`
+  - last block `mlp.proj.weight` only:
+    - payload `3040832`
+    - post-roundtrip BPB `4.0539`
+    - roundtrip delta `+0.0003`
+    - extra bytes vs baseline: `130560`
+  - `tok_emb.weight` plus last block `mlp.proj.weight`:
+    - payload `3300928`
+    - post-roundtrip BPB `4.0537`
+    - roundtrip delta effectively `0.0000`
+    - extra bytes vs baseline: `390656`
+- Working conclusion:
+  - no new tensor-preservation candidate beyond `tok_emb` has enough evidence yet to justify the next cloud cycle
+  - the next cloud artifact lane should stay focused on `tok_emb` protection plus tighter measurement of compression-side tradeoffs
+
+## 2026-03-22 Run Infrastructure Hardening
+- Wrapper scripts now emit a machine-readable per-run summary file at `logs/<RUN_ID>.summary.json`.
+- The summary parser extracts:
+  - artifact bytes
+  - payload bytes
+  - roundtrip exact metrics
+  - final TTT metrics
+  - wall clock seconds
+  - last observed stage
+  - completion status
+- This is meant to survive the same class of SSH/footer loss that previously hid the wall clock on the uncapped A cloud run.

@@ -484,3 +484,39 @@
     - remaining cutoff `3`, gain `0.0022`:
       - `probed_docs=5`, `adapted_docs=2`, `skipped_docs=10`
       - `val_loss=6.9301`, `val_bpb=4.0058`
+## 2026-03-22 Local Quant Sensitivity Refresh
+
+Command:
+```bash
+. .venv/bin/activate && \
+PYTHONPATH=. \
+DATA_PATH=./data/datasets/fineweb10B_sp1024 \
+TOKENIZER_PATH=./data/tokenizers/fineweb_1024_bpe.model \
+VOCAB_SIZE=1024 \
+LOCAL_SMOKE_MODE=1 \
+LOCAL_VAL_MAX_SEQS=64 \
+TRAIN_SEQ_LEN=256 \
+VAL_BATCH_SIZE=2048 \
+NUM_LAYERS=4 \
+MODEL_DIM=256 \
+NUM_HEADS=4 \
+NUM_KV_HEADS=2 \
+MLP_MULT=2 \
+EVAL_STRIDE=64 \
+EVAL_BATCH_SEQS=8 \
+QUANT_SENSITIVITY_OUTPUT_JSON=logs/local_quant_sensitivity_refresh.json \
+python scripts/local_quant_sensitivity.py | tee logs/local_quant_sensitivity_refresh.txt
+```
+
+Purpose:
+- reconfirm `tok_emb` FP16 preservation on the current branch
+- test one additional narrow untied late-stage matrix: the last block `mlp.proj.weight`
+- keep the export microstudy small and interpretable
+
+Result:
+```text
+case:tok_emb_fp16 payload_bytes:3170368 extra_bytes:260096 pre_loss:6.9352 pre_bpb:4.0537 post_loss:6.9352 post_bpb:4.0537 delta_loss:-0.0000 delta_bpb:-0.0000 preserved_bpb_vs_baseline:+0.0003 preserved_bpb_per_extra_byte:0.000000000982 tok_emb_passthrough:True extra_patterns:
+case:tok_emb_plus_late_mlp_proj_fp16 payload_bytes:3300928 extra_bytes:390656 pre_loss:6.9352 pre_bpb:4.0537 post_loss:6.9352 post_bpb:4.0537 delta_loss:-0.0000 delta_bpb:-0.0000 preserved_bpb_vs_baseline:+0.0003 preserved_bpb_per_extra_byte:0.000000000654 tok_emb_passthrough:True extra_patterns:blocks.3.mlp.proj.weight
+case:baseline_current_export payload_bytes:2910272 extra_bytes:0 pre_loss:6.9352 pre_bpb:4.0537 post_loss:6.9356 post_bpb:4.0539 delta_loss:+0.0004 delta_bpb:+0.0003 preserved_bpb_vs_baseline:+0.0000 preserved_bpb_per_extra_byte:0.000000000000 tok_emb_passthrough:False extra_patterns:
+case:late_mlp_proj_fp16 payload_bytes:3040832 extra_bytes:130560 pre_loss:6.9352 pre_bpb:4.0537 post_loss:6.9356 post_bpb:4.0539 delta_loss:+0.0004 delta_bpb:+0.0003 preserved_bpb_vs_baseline:+0.0000 preserved_bpb_per_extra_byte:0.000000000000 tok_emb_passthrough:False extra_patterns:blocks.3.mlp.proj.weight
+```

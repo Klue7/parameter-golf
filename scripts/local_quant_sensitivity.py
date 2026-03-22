@@ -1,24 +1,28 @@
+import json
 import importlib
 import os
 import random
+from pathlib import Path
 
 import numpy as np
 import sentencepiece as spm
 import torch
 
 
-CASES: list[tuple[str, dict[str, str]]] = [
-    ("baseline_current_export", {}),
-    ("tok_emb_fp16", {"INT8_KEEP_TOK_EMB_FP16": "1"}),
-    ("norm_bias_fp16", {"INT8_EXTRA_KEEP_FLOAT_PATTERNS": "norm,bias"}),
-    (
-        "tok_emb_plus_norm_bias_fp16",
-        {
-            "INT8_KEEP_TOK_EMB_FP16": "1",
-            "INT8_EXTRA_KEEP_FLOAT_PATTERNS": "norm,bias",
-        },
-    ),
-]
+def build_cases(args) -> list[tuple[str, dict[str, str]]]:
+    last_block_mlp_proj = f"blocks.{args.num_layers - 1}.mlp.proj.weight"
+    return [
+        ("baseline_current_export", {}),
+        ("tok_emb_fp16", {"INT8_KEEP_TOK_EMB_FP16": "1"}),
+        ("late_mlp_proj_fp16", {"INT8_EXTRA_KEEP_FLOAT_PATTERNS": last_block_mlp_proj}),
+        (
+            "tok_emb_plus_late_mlp_proj_fp16",
+            {
+                "INT8_KEEP_TOK_EMB_FP16": "1",
+                "INT8_EXTRA_KEEP_FLOAT_PATTERNS": last_block_mlp_proj,
+            },
+        ),
+    ]
 
 
 def build_model(tg, args, device: torch.device):
@@ -134,7 +138,10 @@ def run_case(case_name: str, env_updates: dict[str, str]) -> dict[str, object]:
 
 
 def main() -> None:
-    results = [run_case(name, env_updates) for name, env_updates in CASES]
+    import train_gpt as tg
+
+    args = tg.Hyperparameters()
+    results = [run_case(name, env_updates) for name, env_updates in build_cases(args)]
     baseline = results[0]
     ranked = []
     for result in results:
@@ -147,6 +154,10 @@ def main() -> None:
         ranked.append(result)
 
     ranked.sort(key=lambda row: row["preserved_bpb_per_extra_byte"], reverse=True)
+
+    output_path = os.environ.get("QUANT_SENSITIVITY_OUTPUT_JSON", "")
+    if output_path:
+        Path(output_path).write_text(json.dumps(ranked, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
     for row in ranked:
         print(
