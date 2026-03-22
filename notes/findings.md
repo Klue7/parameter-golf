@@ -177,3 +177,63 @@
   - `quantize_state_dict_int8(...)` and `dequantize_state_dict_int8(...)`
   - `GPT.forward(...)` core model behavior
   - local-only flags beyond the local-lab branch
+
+## 2026-03-22 A Export Compact v1
+- Goal:
+  - keep Candidate A math unchanged
+  - keep `tok_emb` FP16 preservation unchanged
+  - change only the serialized container for the already-quantized payload
+- Current exporter:
+  - `quantize_state_dict_int8(...)` builds `quant_obj`
+  - `torch.save(quant_obj)` creates the raw container
+  - `zlib.compress(..., level=9)` produces `final_model.int8.ptz`
+- Prototype exporter:
+  - `INT8_SERIALIZER_FORMAT=compact_v1`
+  - deterministic header-plus-raw-bytes container
+  - same `quant_obj`, same restored tensors, same zlib outer compression
+- Audit target:
+  - compare container bytes, save/load time, and local roundtrip BPB without changing quantization or restored math
+- Local comparison result on the existing tiny roundtrip fixture:
+  - baseline `torchsave_zlib`
+    - artifact `1504219`
+    - payload `3170368`
+    - raw container `3185933`
+    - roundtrip BPB `4.053682`
+    - save/load `0.121783s / 0.011405s`
+  - `compact_v1`
+    - artifact `1498715`
+    - payload `3170368`
+    - raw container `3177127`
+    - header `6747`
+    - roundtrip BPB `4.053682`
+    - save/load `0.109095s / 0.009106s`
+- Byte interpretation:
+  - quantized tensor bytes: `1048576`
+  - scale bytes: `6144`
+  - passthrough bytes: `2115648`
+  - current exporter overhead above raw tensor bytes: `15565`
+  - compact exporter overhead above raw tensor bytes: `6759`
+  - compact exporter saves `8806` raw container bytes before zlib
+  - compact exporter saves `5504` compressed bytes on this fixture with no measurable restored-quality change
+- Lane verdict:
+  - keep the lane for the next cloud cycle
+  - it is a small but clean win, and it changes only container overhead rather than model math
+- Operational validation:
+  - repeated compare (`3` repeats) produced identical artifact bytes for both serializers on every run
+  - repeated roundtrip BPB was identical for both serializers on every run
+  - truncated-artifact loading failed every time for both serializers, so the corruption check behaved as expected
+  - mean save/load timings stayed slightly better for `compact_v1`
+    - baseline `torchsave_zlib`: save `0.114518s`, load `0.011376s`
+    - `compact_v1`: save `0.114517s`, load `0.009981s`
+
+## 2026-03-22 Next Compression Hypothesis
+- One next hypothesis only:
+  - compact the `compact_v1` header further by replacing repeated tensor names, dtype strings, and group labels with indexed tables / short integer tags
+- Why this is the next best target:
+  - the current compact lane already removed most of the container overhead without touching model math
+  - the remaining explicit header is still `6747` bytes on the local fixture, which is now the clearest concentrated non-tensor overhead
+  - this stays fully within serialization/container economics and does not reopen quantization or architecture design
+- What not to do next:
+  - no new preservation tensors
+  - no gating work
+  - no quantization redesign

@@ -9,6 +9,7 @@ from __future__ import annotations
 import copy
 import glob
 import io
+import json
 import math
 import os
 import random
@@ -467,6 +468,8 @@ INT8_KEEP_TOK_EMB_FP16 = bool(int(os.environ.get("INT8_KEEP_TOK_EMB_FP16", "0"))
 INT8_PER_ROW_SCALE_DTYPE = torch.float16
 INT8_CLIP_PERCENTILE = 99.99984
 INT8_CLIP_Q = INT8_CLIP_PERCENTILE / 100.0
+INT8_SERIALIZER_FORMAT = os.environ.get("INT8_SERIALIZER_FORMAT", "torchsave_zlib")
+INT8_COMPACT_MAGIC = b"PGQ1"
 
 def tensor_nbytes(t: Tensor) -> int:
     return int(t.numel()) * int(t.element_size())
@@ -590,6 +593,121 @@ def dequantize_state_dict_int8(obj: dict[str, object]) -> dict[str, Tensor]:
             out_t = out_t.to(dtype=getattr(torch, orig_dtype)).contiguous()
         out[name] = out_t
     return out
+
+
+def quant_state_storage_stats(obj: dict[str, object]) -> dict[str, int]:
+    stats = {
+        "quantized_bytes": 0,
+        "scales_bytes": 0,
+        "passthrough_bytes": 0,
+        "quantized_tensors": 0,
+        "scales_tensors": 0,
+        "passthrough_tensors": 0,
+    }
+    for group in ("quantized", "scales", "passthrough"):
+        stats[f"{group}_tensors"] = len(obj[group])
+        stats[f"{group}_bytes"] = sum(tensor_nbytes(t) for t in obj[group].values())
+    stats["tensor_data_bytes"] = (
+        stats["quantized_bytes"] + stats["scales_bytes"] + stats["passthrough_bytes"]
+    )
+    return stats
+
+
+def serialize_quant_state_compact(quant_obj: dict[str, object]) -> tuple[bytes, dict[str, int]]:
+    entries: list[dict[str, object]] = []
+    chunks: list[bytes] = []
+    for group in ("quantized", "scales", "passthrough"):
+        tensors = quant_obj[group]
+        for name in sorted(tensors):
+            t = tensors[name].detach().to("cpu").contiguous()
+            arr = t.numpy()
+            raw = arr.tobytes(order="C")
+            entries.append(
+                {
+                    "group": group,
+                    "name": name,
+                    "numpy_dtype": arr.dtype.str,
+                    "shape": list(arr.shape),
+                    "nbytes": len(raw),
+                }
+            )
+            chunks.append(raw)
+
+    header = {
+        "format": "int8_compact_v1",
+        "quant_format": quant_obj["__quant_format__"],
+        "dtypes": quant_obj["dtypes"],
+        "qmeta": quant_obj.get("qmeta", {}),
+        "passthrough_orig_dtypes": quant_obj.get("passthrough_orig_dtypes", {}),
+        "entries": entries,
+    }
+    header_bytes = json.dumps(header, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    raw = INT8_COMPACT_MAGIC + len(header_bytes).to_bytes(8, "little") + header_bytes + b"".join(chunks)
+    return raw, {"header_bytes": len(header_bytes), "raw_container_bytes": len(raw)}
+
+
+def deserialize_quant_state_compact(raw: bytes) -> dict[str, object]:
+    if not raw.startswith(INT8_COMPACT_MAGIC):
+        raise ValueError("Unexpected compact serializer magic")
+    header_len = int.from_bytes(raw[len(INT8_COMPACT_MAGIC): len(INT8_COMPACT_MAGIC) + 8], "little")
+    header_start = len(INT8_COMPACT_MAGIC) + 8
+    header_end = header_start + header_len
+    header = json.loads(raw[header_start:header_end].decode("utf-8"))
+    cursor = header_end
+    out: dict[str, object] = {
+        "__quant_format__": header["quant_format"],
+        "quantized": {},
+        "scales": {},
+        "dtypes": header["dtypes"],
+        "passthrough": {},
+    }
+    if header.get("qmeta"):
+        out["qmeta"] = header["qmeta"]
+    if header.get("passthrough_orig_dtypes"):
+        out["passthrough_orig_dtypes"] = header["passthrough_orig_dtypes"]
+
+    mv = memoryview(raw)
+    for entry in header["entries"]:
+        nbytes = int(entry["nbytes"])
+        buf = mv[cursor: cursor + nbytes]
+        cursor += nbytes
+        arr = np.frombuffer(buf, dtype=np.dtype(entry["numpy_dtype"])).copy().reshape(entry["shape"])
+        out[entry["group"]][entry["name"]] = torch.from_numpy(arr).contiguous()
+    if cursor != len(raw):
+        raise ValueError("Compact serializer trailing bytes mismatch")
+    return out
+
+
+def serialize_quant_state(
+    quant_obj: dict[str, object], *, serializer_format: str | None = None
+) -> tuple[bytes, dict[str, object]]:
+    serializer_format = serializer_format or INT8_SERIALIZER_FORMAT
+    stats = quant_state_storage_stats(quant_obj)
+    if serializer_format == "torchsave_zlib":
+        quant_buf = io.BytesIO()
+        torch.save(quant_obj, quant_buf)
+        raw = quant_buf.getvalue()
+        return zlib.compress(raw, level=9), {
+            "serializer_format": serializer_format,
+            "header_bytes": 0,
+            "raw_container_bytes": len(raw),
+            **stats,
+        }
+    if serializer_format == "compact_v1":
+        raw, compact_stats = serialize_quant_state_compact(quant_obj)
+        return zlib.compress(raw, level=9), {
+            "serializer_format": serializer_format,
+            **compact_stats,
+            **stats,
+        }
+    raise ValueError(f"Unsupported serializer format: {serializer_format}")
+
+
+def deserialize_quant_state(blob: bytes) -> dict[str, object]:
+    raw = zlib.decompress(blob)
+    if raw.startswith(INT8_COMPACT_MAGIC):
+        return deserialize_quant_state_compact(raw)
+    return torch.load(io.BytesIO(raw), map_location="cpu")
 
 
 # -----------------------------
@@ -1563,11 +1681,8 @@ def main() -> None:
         log0(f"Total submission size: {model_bytes + code_bytes} bytes")
 
     quant_obj, quant_stats = quantize_state_dict_int8(base_model.state_dict())
-    quant_buf = io.BytesIO()
-    torch.save(quant_obj, quant_buf)
-    quant_raw = quant_buf.getvalue()
-    quant_blob = zlib.compress(quant_raw, level=9)
-    quant_raw_bytes = len(quant_raw)
+    quant_blob, serializer_stats = serialize_quant_state(quant_obj)
+    quant_raw_bytes = int(serializer_stats["raw_container_bytes"])
     if master_process:
         with open("final_model.int8.ptz", "wb") as f:
             f.write(quant_blob)
@@ -1586,7 +1701,7 @@ def main() -> None:
     stage0("roundtrip:start")
     with open("final_model.int8.ptz", "rb") as f:
         quant_blob_disk = f.read()
-    quant_state = torch.load(io.BytesIO(zlib.decompress(quant_blob_disk)), map_location="cpu")
+    quant_state = deserialize_quant_state(quant_blob_disk)
     base_model.load_state_dict(dequantize_state_dict_int8(quant_state), strict=True)
     torch.cuda.synchronize()
     t_qeval = time.perf_counter()
