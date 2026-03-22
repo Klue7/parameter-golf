@@ -5,14 +5,14 @@
   - `codex/toprecord-port`
   - `b490f31398129e3dbc2fddcf46759f108325857b`
 - A export challenger:
-  - `codex/a-export-compact-v1`
-  - `b20eb1e2a2607504739bd3f42955e371dd69be72`
+  - `codex/a-export-compact-v2`
+  - `9d74761adbd7d89e9ba2dedd3a91b8256e87b378`
 - Orchestration/docs branch:
   - `codex/genesis-v2`
 
 ## Cloud Order
 1. A control uncapped-restored rerun
-2. A_export_compact_v1 uncapped-restored challenger
+2. A_export_compact_v2 uncapped-restored challenger
 
 ## A Control Command
 ```bash
@@ -32,7 +32,7 @@ env \
   bash scripts/run_control_toprecord_port.sh
 ```
 
-## A_export_compact_v1 Command
+## A_export_compact_v2 Command
 ```bash
 cd /workspace/parameter-golf-klue
 env \
@@ -46,8 +46,8 @@ env \
   DEBUG_FINAL_VAL_MAX_TOKENS=262144 \
   DEBUG_ROUNDTRIP_VAL_MAX_TOKENS=0 \
   DEBUG_FINAL_TTT_VAL_MAX_TOKENS=0 \
-  RUN_ID=cloud_a_export_compact_v1_uncappedrestored \
-  bash scripts/run_a_export_compact_v1.sh
+  RUN_ID=cloud_a_export_compact_v2_uncappedrestored \
+  bash scripts/run_a_export_compact_v2.sh
 ```
 
 ## Compare These Fields
@@ -61,7 +61,7 @@ env \
 - summary JSON `final_ttt_eval_time_ms`
 
 ## Promotion Rule
-- Promote `A_export_compact_v1` only if:
+- Promote `A_export_compact_v2` only if:
   - restored metrics are equal or negligibly changed
   - artifact bytes improve
   - no runtime or stability regression appears

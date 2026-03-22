@@ -23,8 +23,8 @@ Package the current experiment stack without changing model logic, and make the 
   - branch `codex/toprecord-port`
   - commit `b490f31398129e3dbc2fddcf46759f108325857b`
 - A export challenger:
-  - branch `codex/a-export-compact-v1`
-  - commit `b20eb1e2a2607504739bd3f42955e371dd69be72`
+  - branch `codex/a-export-compact-v2`
+  - commit `9d74761adbd7d89e9ba2dedd3a91b8256e87b378`
 - Orchestration/docs:
   - branch `codex/genesis-v2`
 
@@ -124,7 +124,7 @@ Use the machine-readable run summaries plus the ledger in `notes/results_ledger.
 ## Next Cloud Order
 - The next cloud cycle should compare only:
   1. A control uncapped-restored rerun
-  2. A_export_compact_v1 under the same uncapped-restored harness
+  2. A_export_compact_v2 under the same uncapped-restored harness
 - Exact commands live in `NEXT_CLOUD_RUN_ORDER.md`.
 
 ## What Not To Change Next
