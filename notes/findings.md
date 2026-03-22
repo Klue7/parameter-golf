@@ -237,3 +237,77 @@
   - no new preservation tensors
   - no gating work
   - no quantization redesign
+
+## 2026-03-22 Compact V2 Plan
+- `compact_v2` keeps:
+  - the same quantized tensor bytes
+  - the same scale tensors
+  - the same passthrough tensors
+  - the same `tok_emb` FP16 preservation rule
+  - the same restore math
+- `compact_v2` changes only:
+  - header packing
+  - repeated string elimination
+  - redundant metadata removal
+- local exporter shootout now targets:
+  - `torchsave_zlib`
+  - `compact_v1`
+  - `compact_v2`
+- fixture tiers:
+  - `tiny`
+  - `standard`
+  - `stress`
+
+## 2026-03-22 Compact V2 Result
+- Standard-tier exporter comparison (`3` repeats):
+  - `torchsave_zlib`
+    - artifact `1504219`
+    - raw container `3185933`
+    - header `0`
+    - roundtrip BPB `4.053682`
+    - determinism `True`
+    - corruption check `True`
+  - `compact_v1`
+    - artifact `1498715`
+    - raw container `3177127`
+    - header `6747`
+    - roundtrip BPB `4.053682`
+    - determinism `True`
+    - corruption check `True`
+  - `compact_v2`
+    - artifact `1498619`
+    - raw container `3172417`
+    - header `2041`
+    - roundtrip BPB `4.053682`
+    - determinism `True`
+    - corruption check `True`
+- Tier sanity checks:
+  - `tiny`
+    - `compact_v2` beat `compact_v1` by `115` compressed bytes and kept identical BPB / equivalence checks
+  - `stress`
+    - `compact_v2` beat `compact_v1` by `62` compressed bytes and kept identical BPB / equivalence checks
+- Equivalence checks added and passing:
+  - tensor name match
+  - tensor count match
+  - tensor shape match
+  - stored tensor exact match
+  - passthrough tensor exact match
+  - deterministic parse / reserialize
+  - truncated artifact failure behavior
+- Byte-budget interpretation on the standard fixture:
+  - payload bytes stay fixed at `3170368`
+  - quantized tensor bytes stay fixed at `1048576`
+  - scale bytes stay fixed at `6144`
+  - passthrough bytes stay fixed at `2115648`
+  - `compact_v1` serializer overhead: `6759`
+  - `compact_v2` serializer overhead: `2049`
+  - `compact_v2` reduces explicit header bytes from `6747` to `2041`
+  - compressed artifact win vs `compact_v1`: `96` bytes
+- Lane verdict:
+  - promote `compact_v2`
+  - the win is small, but it is deterministic, preserves restored behavior exactly on the local fixtures, and stays fully inside container/header economics
+- Best local exporter lane:
+  - branch `codex/a-export-compact-v2`
+  - worktree `/home/klue/dev/projects/.worktrees/a-export-compact-v2`
+- Next compression hypothesis after `compact_v2`:
+  - compact header metadata further by replacing the remaining name/dtype lookup tables with shorter indexed encodings or packed numeric tags before considering any deeper payload changes

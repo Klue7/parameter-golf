@@ -469,7 +469,8 @@ INT8_PER_ROW_SCALE_DTYPE = torch.float16
 INT8_CLIP_PERCENTILE = 99.99984
 INT8_CLIP_Q = INT8_CLIP_PERCENTILE / 100.0
 INT8_SERIALIZER_FORMAT = os.environ.get("INT8_SERIALIZER_FORMAT", "torchsave_zlib")
-INT8_COMPACT_MAGIC = b"PGQ1"
+INT8_COMPACT_V1_MAGIC = b"PGQ1"
+INT8_COMPACT_V2_MAGIC = b"PGQ2"
 
 def tensor_nbytes(t: Tensor) -> int:
     return int(t.numel()) * int(t.element_size())
@@ -613,7 +614,7 @@ def quant_state_storage_stats(obj: dict[str, object]) -> dict[str, int]:
     return stats
 
 
-def serialize_quant_state_compact(quant_obj: dict[str, object]) -> tuple[bytes, dict[str, int]]:
+def serialize_quant_state_compact_v1(quant_obj: dict[str, object]) -> tuple[bytes, dict[str, int]]:
     entries: list[dict[str, object]] = []
     chunks: list[bytes] = []
     for group in ("quantized", "scales", "passthrough"):
@@ -642,15 +643,15 @@ def serialize_quant_state_compact(quant_obj: dict[str, object]) -> tuple[bytes, 
         "entries": entries,
     }
     header_bytes = json.dumps(header, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    raw = INT8_COMPACT_MAGIC + len(header_bytes).to_bytes(8, "little") + header_bytes + b"".join(chunks)
+    raw = INT8_COMPACT_V1_MAGIC + len(header_bytes).to_bytes(8, "little") + header_bytes + b"".join(chunks)
     return raw, {"header_bytes": len(header_bytes), "raw_container_bytes": len(raw)}
 
 
-def deserialize_quant_state_compact(raw: bytes) -> dict[str, object]:
-    if not raw.startswith(INT8_COMPACT_MAGIC):
+def deserialize_quant_state_compact_v1(raw: bytes) -> dict[str, object]:
+    if not raw.startswith(INT8_COMPACT_V1_MAGIC):
         raise ValueError("Unexpected compact serializer magic")
-    header_len = int.from_bytes(raw[len(INT8_COMPACT_MAGIC): len(INT8_COMPACT_MAGIC) + 8], "little")
-    header_start = len(INT8_COMPACT_MAGIC) + 8
+    header_len = int.from_bytes(raw[len(INT8_COMPACT_V1_MAGIC): len(INT8_COMPACT_V1_MAGIC) + 8], "little")
+    header_start = len(INT8_COMPACT_V1_MAGIC) + 8
     header_end = header_start + header_len
     header = json.loads(raw[header_start:header_end].decode("utf-8"))
     cursor = header_end
@@ -678,6 +679,107 @@ def deserialize_quant_state_compact(raw: bytes) -> dict[str, object]:
     return out
 
 
+def serialize_quant_state_compact_v2(quant_obj: dict[str, object]) -> tuple[bytes, dict[str, int]]:
+    name_table: list[str] = []
+    name_index: dict[str, int] = {}
+    np_dtype_table: list[str] = []
+    np_dtype_index: dict[str, int] = {}
+    torch_dtype_table: list[str] = []
+    torch_dtype_index: dict[str, int] = {}
+    entries_by_group: dict[str, list[list[object]]] = {"quantized": [], "scales": [], "passthrough": []}
+    chunks: list[bytes] = []
+
+    def intern(table: list[str], lookup: dict[str, int], value: str) -> int:
+        idx = lookup.get(value)
+        if idx is None:
+            idx = len(table)
+            table.append(value)
+            lookup[value] = idx
+        return idx
+
+    for group in ("quantized", "scales", "passthrough"):
+        tensors = quant_obj[group]
+        for name in sorted(tensors):
+            t = tensors[name].detach().to("cpu").contiguous()
+            arr = t.numpy()
+            raw = arr.tobytes(order="C")
+            name_idx = intern(name_table, name_index, name)
+            np_dtype_idx = intern(np_dtype_table, np_dtype_index, arr.dtype.str)
+            entries_by_group[group].append([name_idx, np_dtype_idx, list(arr.shape)])
+            chunks.append(raw)
+
+    quant_dtype_entries = []
+    for name in sorted(quant_obj["dtypes"]):
+        name_idx = name_index[name]
+        torch_dtype_idx = intern(torch_dtype_table, torch_dtype_index, quant_obj["dtypes"][name])
+        quant_dtype_entries.append([name_idx, torch_dtype_idx])
+
+    passthrough_orig_entries = []
+    for name in sorted(quant_obj.get("passthrough_orig_dtypes", {})):
+        name_idx = name_index[name]
+        torch_dtype_idx = intern(torch_dtype_table, torch_dtype_index, quant_obj["passthrough_orig_dtypes"][name])
+        passthrough_orig_entries.append([name_idx, torch_dtype_idx])
+
+    header = {
+        "qf": quant_obj["__quant_format__"],
+        "n": name_table,
+        "u": np_dtype_table,
+        "t": torch_dtype_table,
+        "q": entries_by_group["quantized"],
+        "s": entries_by_group["scales"],
+        "p": entries_by_group["passthrough"],
+    }
+    if quant_dtype_entries:
+        header["d"] = quant_dtype_entries
+    if passthrough_orig_entries:
+        header["o"] = passthrough_orig_entries
+
+    header_bytes = json.dumps(header, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    raw = INT8_COMPACT_V2_MAGIC + len(header_bytes).to_bytes(4, "little") + header_bytes + b"".join(chunks)
+    return raw, {"header_bytes": len(header_bytes), "raw_container_bytes": len(raw)}
+
+
+def deserialize_quant_state_compact_v2(raw: bytes) -> dict[str, object]:
+    if not raw.startswith(INT8_COMPACT_V2_MAGIC):
+        raise ValueError("Unexpected compact_v2 serializer magic")
+    header_len = int.from_bytes(raw[len(INT8_COMPACT_V2_MAGIC): len(INT8_COMPACT_V2_MAGIC) + 4], "little")
+    header_start = len(INT8_COMPACT_V2_MAGIC) + 4
+    header_end = header_start + header_len
+    header = json.loads(raw[header_start:header_end].decode("utf-8"))
+    names = header["n"]
+    np_dtypes = header["u"]
+    torch_dtypes = header.get("t", [])
+
+    out: dict[str, object] = {
+        "__quant_format__": header["qf"],
+        "quantized": {},
+        "scales": {},
+        "dtypes": {},
+        "passthrough": {},
+    }
+
+    if "d" in header:
+        out["dtypes"] = {names[name_idx]: torch_dtypes[dtype_idx] for name_idx, dtype_idx in header["d"]}
+    if "o" in header:
+        out["passthrough_orig_dtypes"] = {
+            names[name_idx]: torch_dtypes[dtype_idx] for name_idx, dtype_idx in header["o"]
+        }
+
+    cursor = header_end
+    mv = memoryview(raw)
+    for header_key, group in (("q", "quantized"), ("s", "scales"), ("p", "passthrough")):
+        for name_idx, np_dtype_idx, shape in header[header_key]:
+            dtype = np.dtype(np_dtypes[np_dtype_idx])
+            nbytes = int(np.prod(shape, dtype=np.int64)) * dtype.itemsize if shape else dtype.itemsize
+            buf = mv[cursor: cursor + nbytes]
+            cursor += nbytes
+            arr = np.frombuffer(buf, dtype=dtype).copy().reshape(shape)
+            out[group][names[name_idx]] = torch.from_numpy(arr).contiguous()
+    if cursor != len(raw):
+        raise ValueError("Compact_v2 serializer trailing bytes mismatch")
+    return out
+
+
 def serialize_quant_state(
     quant_obj: dict[str, object], *, serializer_format: str | None = None
 ) -> tuple[bytes, dict[str, object]]:
@@ -694,7 +796,14 @@ def serialize_quant_state(
             **stats,
         }
     if serializer_format == "compact_v1":
-        raw, compact_stats = serialize_quant_state_compact(quant_obj)
+        raw, compact_stats = serialize_quant_state_compact_v1(quant_obj)
+        return zlib.compress(raw, level=9), {
+            "serializer_format": serializer_format,
+            **compact_stats,
+            **stats,
+        }
+    if serializer_format == "compact_v2":
+        raw, compact_stats = serialize_quant_state_compact_v2(quant_obj)
         return zlib.compress(raw, level=9), {
             "serializer_format": serializer_format,
             **compact_stats,
@@ -705,8 +814,10 @@ def serialize_quant_state(
 
 def deserialize_quant_state(blob: bytes) -> dict[str, object]:
     raw = zlib.decompress(blob)
-    if raw.startswith(INT8_COMPACT_MAGIC):
-        return deserialize_quant_state_compact(raw)
+    if raw.startswith(INT8_COMPACT_V2_MAGIC):
+        return deserialize_quant_state_compact_v2(raw)
+    if raw.startswith(INT8_COMPACT_V1_MAGIC):
+        return deserialize_quant_state_compact_v1(raw)
     return torch.load(io.BytesIO(raw), map_location="cpu")
 
 
